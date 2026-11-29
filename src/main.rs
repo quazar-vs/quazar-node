@@ -294,6 +294,11 @@ async fn main() {
         exchange::background_listing_expiry(state_lots).await;
     });
 
+    let state_watch = state.clone();
+    tokio::spawn(async move {
+        resources::background_resource_watch(state_watch).await;
+    });
+
     let public_routes = Router::new()
         .route("/auth/login", post(login_handler))
         .route("/auth/check", get(check_password_handler))

@@ -1961,4 +1961,26 @@ async fn resource_lifecycle_passport_gate() {
     .await
     .expect("grant access");
     assert_eq!(api.data.unwrap()["granted"], serde_json::json!(true));
+
+    // Watcher: valid-passport resource is available; mark_watched records status.
+    let avail = crate::resources::available_resources(&pool).await;
+    assert!(avail.iter().any(|(id, _, _)| id == &qres_id));
+    crate::resources::mark_watched(&pool, &qres_id, "watched").await;
+    let ws: String =
+        sqlx::query_scalar("SELECT watch_status FROM quazar_resources WHERE id = $1")
+            .bind(&qres_id)
+            .fetch_one(&pool)
+            .await
+            .expect("watch_status");
+    assert_eq!(ws, "watched");
+
+    // Expired passport removes the resource from the watch set.
+    sqlx::query("UPDATE citizens SET passport_expires = $1 WHERE id = $2")
+        .bind(now - 100)
+        .bind(&cid)
+        .execute(&pool)
+        .await
+        .expect("expire passport again");
+    let avail = crate::resources::available_resources(&pool).await;
+    assert!(!avail.iter().any(|(id, _, _)| id == &qres_id));
 }

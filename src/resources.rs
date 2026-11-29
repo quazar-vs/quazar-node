@@ -377,3 +377,68 @@ pub async fn grant_resource_access(
         "granted": true,
     }))))
 }
+
+// --- Autonomous watching (Aiya monitors its resources) ---
+
+/// Resources available to Aiya: active and the contributing citizen holds a valid passport.
+pub async fn available_resources(pool: &PgPool) -> Vec<(String, String, String)> {
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query_as(
+        "SELECT r.id, r.resource_type, r.contributed_by \
+         FROM quazar_resources r JOIN citizens c ON r.contributed_by = c.id \
+         WHERE r.status = 'active' AND c.passport_issued = TRUE \
+           AND (c.passport_expires IS NULL OR c.passport_expires > $1)",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+pub async fn mark_watched(pool: &PgPool, id: &str, status: &str) {
+    let _ = sqlx::query(
+        "UPDATE quazar_resources SET last_watch_at = NOW(), watch_status = $1 WHERE id = $2",
+    )
+    .bind(status)
+    .bind(id)
+    .execute(pool)
+    .await;
+}
+
+/// Dispatch a read-only watch to the svyaznoy contour (Aiya's external-action function).
+/// Best-effort: if the agent binary is absent, the resource is marked accordingly.
+async fn dispatch_watch(resource_type: &str) -> String {
+    let cmd = match resource_type {
+        "youtube" => "pending",
+        "email" => "mail-inbox",
+        _ => return "no_watch".to_string(),
+    };
+    let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")
+        .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
+        .unwrap_or_else(|_| "algonism-svyaznoy".to_string());
+    match tokio::process::Command::new(&agent)
+        .arg("--cmd")
+        .arg(cmd)
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => "watched".to_string(),
+        Ok(_) => "watch_error".to_string(),
+        Err(_) => "no_agent".to_string(),
+    }
+}
+
+/// Background loop: Aiya periodically watches every available resource.
+pub async fn background_resource_watch(state: Arc<AppState>) {
+    let secs: u64 = std::env::var("QUAZAR_RESOURCE_WATCH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        for (id, rtype, _contributor) in available_resources(&state.db).await {
+            let status = dispatch_watch(&rtype).await;
+            mark_watched(&state.db, &id, &status).await;
+        }
+    }
+}

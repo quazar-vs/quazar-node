@@ -190,3 +190,16 @@ IMAP_PASSWORD=          # Gmail App Password; не логировать
 Next step оператора: скопировать `email.env.example` → `email.env`, выставить `IMAP_PASSWORD` (тот же app password, что в `SMTP_PASSWORD` узла, часто подходит), `chmod 600 email.env`.
 
 Ответы во внешнюю почту — только после явной политики Секретаря; пока исходящие агента не обязательны (системный SMTP узла остаётся для регистраций).
+
+---
+
+## Автономное наблюдение (Айя следит за ресурсами)
+
+Связной — **функция Айи** (единой сущности квазара), не отдельный агент. «Секретарь» и «связной» — имена функций Айи.
+
+Узел (`quazar-node`) автономно наблюдает ресурсы граждан через цикл `background_resource_watch` (`src/resources.rs`):
+- каждые `QUAZAR_RESOURCE_WATCH_SECS` (по умолчанию 300) перечисляет **доступные** ресурсы (`quazar_resources.status='active'` + **действующий паспорт** предоставившего гражданина);
+- диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending`, `email → --cmd mail-inbox`;
+- фиксирует `last_watch_at` / `watch_status` (`watched` / `watch_error` / `no_agent` / `no_watch`).
+
+Истёк паспорт гражданина — ресурс выпадает из наблюдения до продления. Ключи ресурсов граждан хранятся зашифрованно в БД у гражданина (`citizen_resources`), не в файловой системе связного; связной берёт их через `GET /resources/:id/key` (только Айя, гейт паспорта). Операционные ключи самого аккаунта республики (YouTube `quazardr@gmail.com`) остаются в layout связного выше.
