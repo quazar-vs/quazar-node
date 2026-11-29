@@ -503,16 +503,7 @@ fn position_with_label(s: &ServiceItem) -> serde_json::Value {
         "access": s.access_roles,
         "access_roles": s.access_roles,
         "access_level": access_level.as_str(),
-        "access_level_ru": match access_level {
-            Role::Citizen => "Гражданин",
-            Role::Guardian => "Страж",
-            Role::Judge => "Судья",
-            Role::Mayor => "Мэр",
-            Role::Aiya => "Айя",
-            Role::Founder => "Основатель",
-            Role::Agent => "Агент",
-            Role::Candidate => "Кандидат",
-        },
+        "access_level_ru": access_level.display_ru(),
         "work_kind": s.work_kind,
         "work_kind_label": work_kind_label(&s.work_kind),
     })

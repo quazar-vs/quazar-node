@@ -252,6 +252,86 @@ pub async fn process_pending_replies(pool: &PgPool) -> usize {
     answer_pending_items(pool, &items, auto_reply).await
 }
 
+// --- Mail auto-reply (policy-gated) ---
+
+/// Extract an email address from a From header ("Name <a@b>" or "a@b").
+pub fn extract_email_addr(from: &str) -> Option<String> {
+    let from = from.trim();
+    if let (Some(l), Some(r)) = (from.find('<'), from.find('>')) {
+        if r > l + 1 {
+            let addr = from[l + 1..r].trim();
+            if addr.contains('@') {
+                return Some(addr.to_string());
+            }
+        }
+    }
+    if from.contains('@') && !from.contains(' ') {
+        return Some(from.to_string());
+    }
+    None
+}
+
+/// Fetch recent INBOX headers from the svyaznoy contour (read-only).
+pub async fn fetch_mail_inbox() -> Vec<serde_json::Value> {
+    let out = tokio::process::Command::new(svyaznoy_agent())
+        .arg("--cmd")
+        .arg("mail-inbox")
+        .output()
+        .await;
+    let Ok(out) = out else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    v["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// Answer each mail item via the brain; optionally send the reply via SMTP.
+/// Returns the number of items answered.
+pub async fn answer_mail_items(
+    pool: &PgPool,
+    items: &[serde_json::Value],
+    auto_send: bool,
+) -> usize {
+    let smtp = if auto_send { crate::email::SmtpConfig::from_env() } else { None };
+    let mut processed = 0;
+    for item in items {
+        let subject = item["subject"].as_str().unwrap_or("").trim();
+        let from = item["from"].as_str().unwrap_or("");
+        let Some(addr) = extract_email_addr(from) else { continue };
+        if subject.is_empty() {
+            continue;
+        }
+        if let Ok(out) = answer(pool, subject).await {
+            processed += 1;
+            if let Some(cfg) = &smtp {
+                let _ = crate::email::send_plain_email_public(
+                    cfg,
+                    &addr,
+                    &format!("Re: {subject}"),
+                    out.answer,
+                )
+                .await;
+            }
+        }
+    }
+    processed
+}
+
+/// Watcher hook: mail auto-reply, strictly policy-gated (QUAZAR_MAIL_AUTO_REPLY=1).
+/// Canon: replies to external mail only after an explicit policy; default off.
+pub async fn process_mail_replies(pool: &PgPool) -> usize {
+    let enabled = std::env::var("QUAZAR_MAIL_AUTO_REPLY").map(|v| v == "1").unwrap_or(false);
+    if !enabled {
+        return 0;
+    }
+    let items = fetch_mail_inbox().await;
+    answer_mail_items(pool, &items, true).await
+}
+
 /// POST /aiya/learn — Aiya/Founder manually teaches an answer.
 pub async fn learn_handler(
     State(state): State<Arc<AppState>>,

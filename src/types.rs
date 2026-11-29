@@ -41,6 +41,20 @@ impl Role {
         }
     }
 
+    /// Single source of truth for the Russian display name of a role.
+    pub fn display_ru(&self) -> &'static str {
+        match self {
+            Role::Citizen => "Гражданин",
+            Role::Guardian => "Страж",
+            Role::Judge => "Судья",
+            Role::Mayor => "Мэр",
+            Role::Aiya => "Айя",
+            Role::Founder => "Основатель",
+            Role::Agent => "Агент",
+            Role::Candidate => "Кандидат",
+        }
+    }
+
     pub fn satisfies(&self, required: &Role) -> bool {
         match required {
             Role::Founder => matches!(self, Role::Founder),

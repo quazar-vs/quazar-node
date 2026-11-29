@@ -182,16 +182,7 @@ fn require_aiya_admin(auth: &AuthContext) -> Option<axum::response::Response> {
 }
 
 fn role_display_ru(role: &Role) -> &'static str {
-    match role {
-        Role::Citizen => "Гражданин",
-        Role::Guardian => "Страж",
-        Role::Judge => "Судья",
-        Role::Mayor => "Мэр",
-        Role::Aiya => "Айя",
-        Role::Founder => "Основатель",
-        Role::Agent => "Агент",
-        Role::Candidate => "Кандидат",
-    }
+    role.display_ru()
 }
 
 fn access_for_role(role: &Role) -> Vec<&'static str> {

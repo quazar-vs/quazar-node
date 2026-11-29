@@ -470,5 +470,28 @@ pub async fn background_resource_watch(state: Arc<AppState>) {
         if answered > 0 {
             tracing::info!(answered, "Aiya answered pending comments");
         }
+        // Mail auto-reply, strictly policy-gated (QUAZAR_MAIL_AUTO_REPLY=1).
+        let mailed = crate::aiya_brain::process_mail_replies(&state.db).await;
+        if mailed > 0 {
+            tracing::info!(mailed, "Aiya answered mail");
+        }
     }
+}
+
+/// Citizen-contributed YouTube channels available for dispatch (active + valid passport).
+/// Per-channel dispatch uses these; the svyaznoy contour currently operates the republic
+/// account, so per-citizen-channel watching is the next integration step.
+pub async fn available_youtube_resources(pool: &PgPool) -> Vec<(String, String)> {
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query_as(
+        "SELECT r.id, r.contributed_by \
+         FROM quazar_resources r JOIN citizens c ON r.contributed_by = c.id \
+         WHERE r.status = 'active' AND r.resource_type = 'youtube' \
+           AND c.passport_issued = TRUE \
+           AND (c.passport_expires IS NULL OR c.passport_expires > $1)",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
 }

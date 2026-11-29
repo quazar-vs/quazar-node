@@ -2104,3 +2104,73 @@ async fn spending_requires_valid_passport() {
         .expect("expire");
     assert!(ensure_passport_for_spending(&pool, &valid).await.is_err());
 }
+
+#[tokio::test]
+async fn mail_reply_parsing_and_channel_dispatch() {
+    use crate::aiya_brain::{answer_mail_items, extract_email_addr, learn};
+    use crate::resources::available_youtube_resources;
+    use serde_json::json;
+
+    ensure_test_auth_secrets();
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip mail_reply_parsing_and_channel_dispatch: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+
+    // From-header parsing.
+    assert_eq!(extract_email_addr("Имя <a@b.com>").as_deref(), Some("a@b.com"));
+    assert_eq!(extract_email_addr("a@b.com").as_deref(), Some("a@b.com"));
+    assert_eq!(extract_email_addr("no-address"), None);
+
+    // Mail answered from memory (auto_send=false → no SMTP, no network).
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let subj = format!("вопрос почты {n}");
+    learn(&pool, &subj, "ответ почты", "manual", None).await.expect("learn");
+    let items = vec![
+        json!({"from": "User <x@y.com>", "subject": subj}),
+        json!({"from": "bad", "subject": subj}), // no addr → skipped
+    ];
+    let processed = answer_mail_items(&pool, &items, false).await;
+    assert_eq!(processed, 1);
+
+    // Citizen YouTube channel available for dispatch (valid passport).
+    let now = chrono::Utc::now().timestamp();
+    let cid = format!("yt-cit-{n}");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, passport_expires)
+         VALUES ($1, $2, '00', 'active', 'Citizen', $3, TRUE, $4)",
+    )
+    .bind(&cid)
+    .bind(format!("ytc{n}"))
+    .bind(now)
+    .bind(now + 100_000)
+    .execute(&pool)
+    .await
+    .expect("citizen");
+    let cres = format!("yt-cres-{n}");
+    sqlx::query(
+        "INSERT INTO citizen_resources (id, citizen_id, resource_type, label, enc_key)
+         VALUES ($1, $2, 'youtube', 'канал', $3)",
+    )
+    .bind(&cres)
+    .bind(&cid)
+    .bind(crate::resources::encrypt_key("yt-key").unwrap())
+    .execute(&pool)
+    .await
+    .expect("key");
+    let qres = format!("yt-qres-{n}");
+    sqlx::query(
+        "INSERT INTO quazar_resources (id, resource_type, contributed_by, citizen_resource_id, status)
+         VALUES ($1, 'youtube', $2, $3, 'active')",
+    )
+    .bind(&qres)
+    .bind(&cid)
+    .bind(&cres)
+    .execute(&pool)
+    .await
+    .expect("resource");
+    let chans = available_youtube_resources(&pool).await;
+    assert!(chans.iter().any(|(id, _)| id == &qres));
+}
