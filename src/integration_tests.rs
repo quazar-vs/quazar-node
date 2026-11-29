@@ -2052,3 +2052,55 @@ async fn aiya_watcher_answers_pending_from_memory() {
     let processed = answer_pending_items(&pool, &items, false).await;
     assert_eq!(processed, 2);
 }
+
+#[tokio::test]
+async fn spending_requires_valid_passport() {
+    use crate::exchange::ensure_passport_for_spending;
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip spending_requires_valid_passport: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let now = chrono::Utc::now().timestamp();
+
+    // Active citizen WITHOUT a passport (citizenship granted, passport pending).
+    let no_passport = format!("sp-nopass-{n}");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued)
+         VALUES ($1, $2, '00', 'active', 'Citizen', $3, FALSE)",
+    )
+    .bind(&no_passport)
+    .bind(format!("spn{n}"))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("no-passport fixture");
+    assert!(ensure_passport_for_spending(&pool, &no_passport).await.is_err());
+
+    // Active citizen with a VALID passport → spending allowed.
+    let valid = format!("sp-valid-{n}");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, passport_expires)
+         VALUES ($1, $2, '00', 'active', 'Citizen', $3, TRUE, $4)",
+    )
+    .bind(&valid)
+    .bind(format!("spv{n}"))
+    .bind(now)
+    .bind(now + 100_000)
+    .execute(&pool)
+    .await
+    .expect("valid-passport fixture");
+    assert!(ensure_passport_for_spending(&pool, &valid).await.is_ok());
+
+    // Expired passport → spending blocked until renewal.
+    sqlx::query("UPDATE citizens SET passport_expires = $1 WHERE id = $2")
+        .bind(now - 100)
+        .bind(&valid)
+        .execute(&pool)
+        .await
+        .expect("expire");
+    assert!(ensure_passport_for_spending(&pool, &valid).await.is_err());
+}

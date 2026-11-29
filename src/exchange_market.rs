@@ -18,8 +18,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::exchange::{
-    buyer_unit_price, default_shelf_life_secs, emit_event, ensure_active_citizen, get_balance,
-    lock_balance, seller_unit_price, set_balance, ExchangeError, ExchangeResult, STATE_RESERVE_ID,
+    buyer_unit_price, default_shelf_life_secs, emit_event, ensure_active_citizen,
+    ensure_passport_for_spending, get_balance, lock_balance, seller_unit_price, set_balance,
+    ExchangeError, ExchangeResult, STATE_RESERVE_ID,
 };
 use crate::response::ApiResponse;
 use crate::AppState;
@@ -524,6 +525,7 @@ pub async fn buy_republic_lot(
     }
     let buyer_id = auth.resolve_account_id(&state.db).await;
     ensure_active_citizen(&state.db, &buyer_id).await?;
+    ensure_passport_for_spending(&state.db, &buyer_id).await?;
 
     let mut tx = state
         .db

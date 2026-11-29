@@ -256,6 +256,18 @@ pub(crate) async fn ensure_active_citizen(pool: &PgPool, citizen_id: &str) -> Ex
     }
 }
 
+/// Canon: spending quasi requires a valid passport (no passport ⇒ no spending).
+/// Citizenship may be granted before the passport, so active status alone is not enough.
+pub(crate) async fn ensure_passport_for_spending(pool: &PgPool, citizen_id: &str) -> ExchangeResult<()> {
+    if crate::resources::passport_valid(pool, citizen_id).await {
+        Ok(())
+    } else {
+        Err(ExchangeError::BadRequest(
+            "Трата квази доступна только с действующим паспортом".into(),
+        ))
+    }
+}
+
 pub(crate) async fn get_balance(pool: &PgPool, citizen_id: &str) -> ExchangeResult<i64> {
     let amount: Option<i64> =
         sqlx::query_scalar("SELECT amount FROM balances WHERE citizen_id = $1")
@@ -2377,6 +2389,7 @@ pub async fn buy_listing(
     }
     let buyer_id = auth.resolve_account_id(&state.db).await;
     ensure_active_citizen(&state.db, &buyer_id).await?;
+    ensure_passport_for_spending(&state.db, &buyer_id).await?;
     if body.quantity == 0 {
         return Err(ExchangeError::BadRequest("quantity must be > 0".into()));
     }
