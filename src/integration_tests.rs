@@ -2021,3 +2021,31 @@ async fn aiya_brain_learn_recall_and_external_fallback() {
     let out = answer(&pool, &q).await.expect("updated answer");
     assert_eq!(out.answer, "Квазар — алгонизм.");
 }
+
+#[tokio::test]
+async fn aiya_watcher_answers_pending_from_memory() {
+    use crate::aiya_brain::{answer_pending_items, learn};
+    use serde_json::json;
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip aiya_watcher_answers_pending_from_memory: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let qa = format!("вопрос а {n}");
+    let qb = format!("вопрос б {n}");
+    learn(&pool, &qa, "ответ а", "manual", None).await.expect("learn a");
+    learn(&pool, &qb, "ответ б", "manual", None).await.expect("learn b");
+
+    let items = vec![
+        json!({"text": qa, "commentId": "c1"}),
+        json!({"text": qb, "commentId": "c2"}),
+        json!({"text": "", "commentId": "c3"}), // skipped: empty
+        json!({"text": format!("неизвестный {n}"), "commentId": "c4"}), // no brain → not answered
+    ];
+    // auto_reply=false: answers computed/learned from memory, no dispatch, no network.
+    let processed = answer_pending_items(&pool, &items, false).await;
+    assert_eq!(processed, 2);
+}

@@ -178,6 +178,80 @@ pub struct LearnBody {
     pub answer: String,
 }
 
+// --- Watcher wiring: answer pending comments and reply via svyaznoy ---
+
+fn svyaznoy_agent() -> String {
+    std::env::var("QUAZAR_SVYAZNOY_AGENT")
+        .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
+        .unwrap_or_else(|_| "algonism-svyaznoy".to_string())
+}
+
+/// Fetch pending comment events from the svyaznoy contour (read-only).
+pub async fn fetch_pending() -> Vec<serde_json::Value> {
+    let out = tokio::process::Command::new(svyaznoy_agent())
+        .arg("--cmd")
+        .arg("pending")
+        .output()
+        .await;
+    let Ok(out) = out else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    v["pending"].as_array().cloned().unwrap_or_default()
+}
+
+/// Send a reply to a comment via the svyaznoy contour.
+pub async fn send_reply(comment_id: &str, text: &str) -> bool {
+    let out = tokio::process::Command::new(svyaznoy_agent())
+        .arg("--cmd")
+        .arg("reply")
+        .arg("--parent")
+        .arg(comment_id)
+        .arg("--source-comment")
+        .arg(comment_id)
+        .arg("--text")
+        .arg(text)
+        .output()
+        .await;
+    matches!(out, Ok(o) if o.status.success())
+}
+
+/// Answer each pending item via the brain (memory → external brain → learn);
+/// optionally dispatch the reply. Returns the number of items answered.
+pub async fn answer_pending_items(
+    pool: &PgPool,
+    items: &[serde_json::Value],
+    auto_reply: bool,
+) -> usize {
+    let mut processed = 0;
+    for item in items {
+        let text = item["text"].as_str().unwrap_or("").trim();
+        let cid = item["commentId"].as_str().unwrap_or("").trim();
+        if text.is_empty() || cid.is_empty() {
+            continue;
+        }
+        if let Ok(out) = answer(pool, text).await {
+            processed += 1;
+            if auto_reply {
+                let _ = send_reply(cid, &out.answer).await;
+            }
+        }
+    }
+    processed
+}
+
+/// Watcher hook: process pending replies. Auto-reply is opt-in (QUAZAR_AUTO_REPLY=1);
+/// otherwise answers are computed/learned but not dispatched (dry run).
+pub async fn process_pending_replies(pool: &PgPool) -> usize {
+    let auto_reply = std::env::var("QUAZAR_AUTO_REPLY").map(|v| v == "1").unwrap_or(false);
+    let items = fetch_pending().await;
+    answer_pending_items(pool, &items, auto_reply).await
+}
+
 /// POST /aiya/learn — Aiya/Founder manually teaches an answer.
 pub async fn learn_handler(
     State(state): State<Arc<AppState>>,

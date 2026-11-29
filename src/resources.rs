@@ -464,5 +464,11 @@ pub async fn background_resource_watch(state: Arc<AppState>) {
             let status = dispatch_watch(&rtype).await;
             mark_watched(&state.db, &id, &status).await;
         }
+        // Brain ↔ watcher: answer pending comments (memory → external brain → learn),
+        // reply via svyaznoy when QUAZAR_AUTO_REPLY=1.
+        let answered = crate::aiya_brain::process_pending_replies(&state.db).await;
+        if answered > 0 {
+            tracing::info!(answered, "Aiya answered pending comments");
+        }
     }
 }
