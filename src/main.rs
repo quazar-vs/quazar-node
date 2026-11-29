@@ -56,6 +56,7 @@ mod projection;
 mod referendum;
 mod register_verify;
 mod response;
+mod resources;
 mod reward_svod;
 mod vpn;
 mod shop;
@@ -540,6 +541,12 @@ async fn main() {
         .route("/citizen/:id/passport", post(issue_passport))
         .route("/citizen/:id/passport", get(city_pass::get_passport_book_handler))
         .route("/citizen/:id/passport/revoke", post(revoke_passport))
+        .route("/citizen/:id/passport/renew", post(renew_passport))
+        .route("/citizen/resources", post(resources::add_citizen_resource))
+        .route("/resources/contribute", post(resources::contribute_resource))
+        .route("/resources", get(resources::list_resources))
+        .route("/resources/:id/key", get(resources::get_resource_key))
+        .route("/resources/:id/grant", post(resources::grant_resource_access))
         .route("/city/:node_id/passes", post(city_pass::issue_visit_pass_handler))
         .route(
             "/city/:node_id/passes/:pass_id/revoke",

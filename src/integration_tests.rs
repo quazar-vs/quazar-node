@@ -1811,3 +1811,154 @@ async fn portal_approve_grants_citizenship_without_passport() {
     .expect("passport count");
     assert_eq!(passport_rows, 0);
 }
+
+#[tokio::test]
+async fn resource_lifecycle_passport_gate() {
+    use std::sync::Arc;
+
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+
+    use crate::auth::AuthContext;
+    use crate::citizen::{renew_passport, IssuePassportRequest};
+    use crate::nodes::NodeRegistry;
+    use crate::resources::{
+        add_citizen_resource, contribute_resource, get_resource_key, grant_resource_access,
+        AddResourceKeyBody, ContributeResourceBody, GrantAccessBody,
+    };
+    use crate::types::Role;
+    use crate::AppState;
+
+    ensure_test_auth_secrets();
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip resource_lifecycle_passport_gate: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let cid = format!("res-cit-{n}");
+    let cname = format!("resc{n}");
+    let other_id = format!("res-other-{n}");
+    let now = chrono::Utc::now().timestamp();
+
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, passport_expires)
+         VALUES ($1, $2, '00', 'active', 'Citizen', $3, TRUE, $4)",
+    )
+    .bind(&cid)
+    .bind(&cname)
+    .bind(now)
+    .bind(now + 100_000)
+    .execute(&pool)
+    .await
+    .expect("citizen fixture");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued)
+         VALUES ($1, $2, '00', 'active', 'Citizen', $3, TRUE)",
+    )
+    .bind(&other_id)
+    .bind(format!("reso{n}"))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("other citizen fixture");
+
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
+
+    let citizen_auth =
+        AuthContext::from_api_key(cname.clone(), Role::Citizen).with_citizen_id(cid.clone());
+    let aiya_auth = AuthContext::from_api_key("aiya".into(), Role::Aiya);
+
+    // Citizen stores a key (encrypted custody).
+    let Json(api) = add_citizen_resource(
+        State(state.clone()),
+        Extension(citizen_auth.clone()),
+        Json(AddResourceKeyBody {
+            resource_type: "youtube".into(),
+            label: "канал".into(),
+            key: "secret-key-123".into(),
+        }),
+    )
+    .await
+    .expect("store key");
+    let cres_id = api.data.unwrap()["id"].as_str().unwrap().to_string();
+
+    // Contribute to Quazar (valid passport; youtube type verified out-of-band).
+    let Json(api) = contribute_resource(
+        State(state.clone()),
+        Extension(citizen_auth.clone()),
+        Json(ContributeResourceBody { citizen_resource_id: cres_id.clone() }),
+    )
+    .await
+    .expect("contribute");
+    let data = api.data.unwrap();
+    let qres_id = data["id"].as_str().unwrap().to_string();
+    assert_eq!(data["verified"], serde_json::json!(true));
+
+    // Aiya fetches the decrypted key.
+    let Json(api) = get_resource_key(
+        State(state.clone()),
+        Extension(aiya_auth.clone()),
+        Path(qres_id.clone()),
+    )
+    .await
+    .expect("aiya fetch key");
+    assert_eq!(api.data.unwrap()["key"], serde_json::json!("secret-key-123"));
+
+    // Passport expires → resource unavailable.
+    sqlx::query("UPDATE citizens SET passport_expires = $1 WHERE id = $2")
+        .bind(now - 100)
+        .bind(&cid)
+        .execute(&pool)
+        .await
+        .expect("expire passport");
+    let err = get_resource_key(
+        State(state.clone()),
+        Extension(aiya_auth.clone()),
+        Path(qres_id.clone()),
+    )
+    .await
+    .expect_err("expired passport must block");
+    assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+    // Renew passport → resource available again.
+    let resp = renew_passport(
+        State(state.clone()),
+        Extension(aiya_auth.clone()),
+        Path(cid.clone()),
+        Json(IssuePassportRequest { expires_in_days: Some(365) }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let Json(api) = get_resource_key(
+        State(state.clone()),
+        Extension(aiya_auth.clone()),
+        Path(qres_id.clone()),
+    )
+    .await
+    .expect("renewed passport restores access");
+    assert_eq!(api.data.unwrap()["key"], serde_json::json!("secret-key-123"));
+
+    // Aiya grants access to another citizen.
+    let Json(api) = grant_resource_access(
+        State(state.clone()),
+        Extension(aiya_auth.clone()),
+        Path(qres_id.clone()),
+        Json(GrantAccessBody { citizen_id: other_id.clone() }),
+    )
+    .await
+    .expect("grant access");
+    assert_eq!(api.data.unwrap()["granted"], serde_json::json!(true));
+}

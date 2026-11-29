@@ -1183,6 +1183,82 @@ pub async fn issue_passport(
     )
 }
 
+/// POST /citizen/:id/passport/renew — extend the passport expiry.
+/// Restores availability of resources the citizen contributed (canon: resource is
+/// usable only while the passport is valid).
+pub async fn renew_passport(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(req): Json<IssuePassportRequest>,
+) -> impl IntoResponse {
+    if !auth.can_manage_citizens() {
+        return permission_denied(&auth);
+    }
+
+    let citizen = match get_citizen_by_id(&state.db, &id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return CitizenError::CitizenNotFound.to_response(),
+        Err(e) => return e.to_response(),
+    };
+
+    if !citizen.passport_issued {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::error(
+                "Паспорт ещё не выдан — продлевать нечего (POST /citizen/:id/passport)".to_string(),
+            )),
+        );
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let days = req.expires_in_days.unwrap_or(365) as i64;
+    let base = citizen.passport_expires.unwrap_or(now).max(now);
+    let new_expires = base + days * 24 * 60 * 60;
+
+    if let Err(e) = sqlx::query("UPDATE citizens SET passport_expires = $1 WHERE id = $2")
+        .bind(new_expires)
+        .bind(&citizen.id)
+        .execute(&state.db)
+        .await
+    {
+        return CitizenError::DatabaseError(e.to_string()).to_response();
+    }
+    let _ = sqlx::query(
+        "UPDATE passports SET expires_at = $1 WHERE citizen_id = $2 AND is_valid = TRUE",
+    )
+    .bind(new_expires)
+    .bind(&citizen.id)
+    .execute(&state.db)
+    .await;
+
+    let event_id = format!("passport_renew_{}_{}", citizen.id, now);
+    let _ = crate::chain_events::emit_signed_event(
+        &state,
+        "CitizenUpdated",
+        &auth.citizen_name,
+        "Продление паспорта",
+        &format!("Паспорт {} продлён до {}", citizen.name, new_expires),
+        Some(&event_id),
+        serde_json::json!({
+            "citizen_id": citizen.id,
+            "status": citizen.status.as_str(),
+            "passport_renewed": true,
+            "passport_expires": new_expires,
+        }),
+    )
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(ApiResponse::success(serde_json::json!({
+            "citizen_id": citizen.id,
+            "passport_expires": new_expires,
+            "message": "Паспорт продлён. Ресурсы гражданина снова доступны квазару."
+        }))),
+    )
+}
+
 pub async fn revoke_passport(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
