@@ -51,6 +51,7 @@ mod p2p;
 mod p2p_quic;
 mod offices;
 mod agents;
+mod aiya_brain;
 mod pending;
 mod projection;
 mod referendum;
@@ -479,6 +480,8 @@ async fn main() {
         )
         .route("/city/appoint", post(offices::appoint_city_role))
         .route("/agents", get(agents::list_agents))
+        .route("/aiya/answer", post(aiya_brain::answer_handler))
+        .route("/aiya/learn", post(aiya_brain::learn_handler))
         .route("/agents/messages", post(agents::post_agent_message))
         .route("/agents/lawyer/impulse", post(agents::post_lawyer_impulse))
         .route(

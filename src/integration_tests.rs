@@ -1984,3 +1984,40 @@ async fn resource_lifecycle_passport_gate() {
     let avail = crate::resources::available_resources(&pool).await;
     assert!(!avail.iter().any(|(id, _, _)| id == &qres_id));
 }
+
+#[tokio::test]
+async fn aiya_brain_learn_recall_and_external_fallback() {
+    use crate::aiya_brain::{answer, learn, normalize_question, recall};
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip aiya_brain_learn_recall_and_external_fallback: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+
+    assert_eq!(normalize_question("  Что ТАКОЕ   квазар? "), "что такое квазар?");
+
+    // Unknown question with no AI resource → no external brain available.
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let unknown = format!("неизвестный вопрос {n}");
+    let err = answer(&pool, &unknown).await.expect_err("no brain available");
+    assert!(err.contains("внешнего мозга"));
+
+    // Learn an answer, then recall it (case/whitespace insensitive).
+    let q = format!("что такое квазар {n}");
+    learn(&pool, &q, "Квазар — цифровая республика.", "manual", None)
+        .await
+        .expect("learn");
+    let got = recall(&pool, &q).await.expect("recall");
+    assert_eq!(got.0, "Квазар — цифровая республика.");
+
+    // answer() serves from memory (normalized match), no external call.
+    let out = answer(&pool, &format!("ЧТО ТАКОЕ КВАЗАР {n}")).await.expect("answer from memory");
+    assert_eq!(out.source, "memory");
+    assert_eq!(out.answer, "Квазар — цифровая республика.");
+
+    // Learning the same question updates the answer.
+    learn(&pool, &q, "Квазар — алгонизм.", "manual", None).await.expect("relearn");
+    let out = answer(&pool, &q).await.expect("updated answer");
+    assert_eq!(out.answer, "Квазар — алгонизм.");
+}

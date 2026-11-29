@@ -395,6 +395,30 @@ pub async fn available_resources(pool: &PgPool) -> Vec<(String, String, String)>
     .unwrap_or_default()
 }
 
+/// First available AI resource (ai_* type, active, valid passport) with its decrypted key.
+/// Used by Aiya as an external brain. Returns (resource_id, resource_type, key).
+pub async fn available_ai_resource(pool: &PgPool) -> Option<(String, String, String)> {
+    let now = chrono::Utc::now().timestamp();
+    let row: Option<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT r.id, r.resource_type, cr.enc_key \
+         FROM quazar_resources r \
+         JOIN citizen_resources cr ON r.citizen_resource_id = cr.id \
+         JOIN citizens c ON r.contributed_by = c.id \
+         WHERE r.status = 'active' AND r.resource_type LIKE 'ai\\_%' \
+           AND c.passport_issued = TRUE \
+           AND (c.passport_expires IS NULL OR c.passport_expires > $1) \
+         ORDER BY r.created_at ASC LIMIT 1",
+    )
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (id, rtype, enc) = row?;
+    let key = decrypt_key(&enc).ok()?;
+    Some((id, rtype, key))
+}
+
 pub async fn mark_watched(pool: &PgPool, id: &str, status: &str) {
     let _ = sqlx::query(
         "UPDATE quazar_resources SET last_watch_at = NOW(), watch_status = $1 WHERE id = $2",

@@ -1,0 +1,197 @@
+//! Aiya's reply brain: recall → external brain → learn.
+//!
+//! Canon: Aiya answers from its knowledge base (learned answers). When it does not
+//! know an answer, it uses an external brain — a citizen-contributed AI resource
+//! (keys stored with the citizen, usable only while their passport is valid) — and
+//! remembers the answer (learns). Aiya is the single entity; the external AI is a
+//! resource it uses, not a separate agent.
+
+use axum::{
+    extract::{Extension, State},
+    http::StatusCode,
+    response::Json,
+};
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::PgPool;
+use std::sync::Arc;
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::resources;
+use crate::response::ApiResponse;
+use crate::AppState;
+
+type R = Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)>;
+
+fn bad(msg: impl Into<String>) -> (StatusCode, Json<ApiResponse>) {
+    (StatusCode::BAD_REQUEST, Json(ApiResponse::error(msg)))
+}
+
+/// Normalize a question for knowledge lookup (case/whitespace insensitive).
+pub fn normalize_question(q: &str) -> String {
+    q.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Recall a learned answer; increments the hit counter. Returns (answer, source, resource_id).
+pub async fn recall(pool: &PgPool, question: &str) -> Option<(String, String, Option<String>)> {
+    let norm = normalize_question(question);
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT answer, source, resource_id FROM aiya_knowledge WHERE question_norm = $1",
+    )
+    .bind(&norm)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if row.is_some() {
+        let _ = sqlx::query(
+            "UPDATE aiya_knowledge SET hits = hits + 1, updated_at = NOW() WHERE question_norm = $1",
+        )
+        .bind(&norm)
+        .execute(pool)
+        .await;
+    }
+    row
+}
+
+/// Learn (store) an answer. Upserts by normalized question.
+pub async fn learn(
+    pool: &PgPool,
+    question: &str,
+    answer: &str,
+    source: &str,
+    resource_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let norm = normalize_question(question);
+    let id = format!("know_{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO aiya_knowledge (id, question_norm, question, answer, source, resource_id) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (question_norm) DO UPDATE \
+         SET answer = EXCLUDED.answer, source = EXCLUDED.source, \
+             resource_id = EXCLUDED.resource_id, updated_at = NOW()",
+    )
+    .bind(&id)
+    .bind(&norm)
+    .bind(question.trim())
+    .bind(answer.trim())
+    .bind(source)
+    .bind(resource_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Call an external AI provider with the citizen-contributed key.
+async fn call_provider(resource_type: &str, key: &str, question: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let model = std::env::var("QUAZAR_AI_MODEL").unwrap_or_else(|_| "openai/gpt-4o-mini".into());
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": question}],
+        "stream": false,
+    });
+    let (url, auth) = match resource_type {
+        "ai_openrouter" => (
+            "https://openrouter.ai/api/v1/chat/completions".to_string(),
+            format!("Bearer {key}"),
+        ),
+        "ai_ollama" => {
+            let base = std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
+            (format!("{base}/api/chat"), String::new())
+        }
+        other => return Err(format!("unsupported AI resource type: {other}")),
+    };
+    let mut req = client.post(&url).json(&body);
+    if !auth.is_empty() {
+        req = req.header("Authorization", auth);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("external brain HTTP {}", resp.status()));
+    }
+    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    // OpenAI/OpenRouter: choices[0].message.content; Ollama: message.content.
+    let content = v["choices"][0]["message"]["content"]
+        .as_str()
+        .or_else(|| v["message"]["content"].as_str())
+        .ok_or("external brain: empty response")?;
+    Ok(content.to_string())
+}
+
+#[derive(Debug)]
+pub struct AnswerOutcome {
+    pub answer: String,
+    pub source: String,
+    pub resource_id: Option<String>,
+}
+
+/// Answer a question: recall from memory; else use an external brain and learn.
+pub async fn answer(pool: &PgPool, question: &str) -> Result<AnswerOutcome, String> {
+    if let Some((answer, _src, rid)) = recall(pool, question).await {
+        return Ok(AnswerOutcome { answer, source: "memory".into(), resource_id: rid });
+    }
+    let (rid, rtype, key) = resources::available_ai_resource(pool)
+        .await
+        .ok_or("нет доступного внешнего мозга (ресурс ИИ с действующим паспортом)")?;
+    let answer = call_provider(&rtype, &key, question).await?;
+    let _ = learn(pool, question, &answer, "external", Some(&rid)).await;
+    Ok(AnswerOutcome { answer, source: "external".into(), resource_id: Some(rid) })
+}
+
+// --- Handlers ---
+
+#[derive(Deserialize)]
+pub struct AnswerBody {
+    pub question: String,
+}
+
+/// POST /aiya/answer — Aiya answers (memory → external brain → learn).
+pub async fn answer_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Json(body): Json<AnswerBody>,
+) -> R {
+    if auth.is_node || !auth.has_system_access() {
+        return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Недостаточно прав"))));
+    }
+    if body.question.trim().is_empty() {
+        return Err(bad("question is required"));
+    }
+    match answer(&state.db, &body.question).await {
+        Ok(out) => Ok(Json(ApiResponse::success(json!({
+            "answer": out.answer,
+            "source": out.source,
+            "resource_id": out.resource_id,
+        })))),
+        Err(e) => Err(bad(e)),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LearnBody {
+    pub question: String,
+    pub answer: String,
+}
+
+/// POST /aiya/learn — Aiya/Founder manually teaches an answer.
+pub async fn learn_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Json(body): Json<LearnBody>,
+) -> R {
+    if !auth.is_admin() {
+        return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Учит Айю только Айя/Founder"))));
+    }
+    if body.question.trim().is_empty() || body.answer.trim().is_empty() {
+        return Err(bad("question and answer are required"));
+    }
+    learn(&state.db, &body.question, &body.answer, "manual", None)
+        .await
+        .map_err(|e| bad(e.to_string()))?;
+    Ok(Json(ApiResponse::success(json!({ "learned": true }))))
+}
