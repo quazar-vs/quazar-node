@@ -1,4 +1,5 @@
-//! Quazar Lawyer agent — legal integrity for Algonism (cite / drift / boundary).
+//! Aiya function: lawyer — legal integrity for Algonism (cite / drift / boundary).
+//! A function-runner of the single Aiya entity, not a separate agent.
 //!
 //! Reads law **only** from the local node (`GET /algonism/awaken`, `GET /law/:file`).
 //! Does not amend law, does not judge, does not settle trades.

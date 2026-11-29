@@ -63,14 +63,15 @@ pub async fn ensure_aiya_entity(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Ensure the Aiya entity and bind all state functions (secretary / sb /
-/// exchange / lawyer) to it. Former separate agents no longer exist.
+/// Ensure the Aiya entity and bind ALL state functions to it. The former separate
+/// agents (secretary / sb / exchange / lawyer / crypto / watcher / svyaznoy) are
+/// functions of the single Aiya entity — their processes are function-runners, not
+/// separate agents.
 pub async fn ensure_state_agents(pool: &PgPool) -> Result<(), sqlx::Error> {
     ensure_aiya_entity(pool).await?;
-    upsert_agent(pool, AIYA_CITIZEN_ID, "secretary", "state", None, None).await?;
-    upsert_agent(pool, AIYA_CITIZEN_ID, "sb", "state", None, None).await?;
-    upsert_agent(pool, AIYA_CITIZEN_ID, "exchange", "state", None, None).await?;
-    upsert_agent(pool, AIYA_CITIZEN_ID, "lawyer", "state", None, None).await?;
+    for kind in ["secretary", "sb", "exchange", "lawyer", "crypto", "watcher", "svyaznoy"] {
+        upsert_agent(pool, AIYA_CITIZEN_ID, kind, "state", None, None).await?;
+    }
     Ok(())
 }
 

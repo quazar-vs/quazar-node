@@ -1,4 +1,5 @@
-//! Crypto market watcher agent (public market data only — no trading).
+//! Aiya function: crypto — market watcher (public market data only — no trading).
+//! A function-runner of the single Aiya entity, not a separate agent.
 //!
 //! Polls Binance spot tickers and logs prices; optionally alerts on % move.
 //!

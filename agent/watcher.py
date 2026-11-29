@@ -27,15 +27,17 @@ EXPECTED_BOT_ID = 8984617018
 EXPECTED_BOT_USERNAME = "Quazar_Agent_Bot"
 DEFAULT_SOCKS_GATEWAY = "socks5h://127.0.0.1:1080"
 
+# Aiya is the single entity; councils/Court abolished — AiyaElected /
+# AppointmentGuardian / AppointmentJudge are legacy and no longer emitted.
 WATCH_EVENT_TYPES = {
     "CitizenAdded",
     "CitizenRemoved",
+    "CitizenUpdated",
     "PassportIssued",
     "PassportRevoked",
     "PeerListUpdate",
-    "AiyaElected",
-    "AppointmentGuardian",
-    "AppointmentJudge",
+    "NodeStarted",
+    "MayorConfirmed",
 }
 
 

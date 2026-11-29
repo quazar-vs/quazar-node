@@ -1403,7 +1403,10 @@ async fn aiya_entity_single_holder_of_agent_functions() {
     .fetch_all(&pool)
     .await
     .expect("state function kinds");
-    assert_eq!(state_kinds, vec!["exchange", "lawyer", "sb", "secretary"]);
+    assert_eq!(
+        state_kinds,
+        vec!["crypto", "exchange", "lawyer", "sb", "secretary", "svyaznoy", "watcher"]
+    );
 
     let n = uuid::Uuid::new_v4().simple().to_string();
     ensure_city_agents(&pool, &format!("QZ-CITY-{n}"), &format!("city-{n}"), "mayor-id")
