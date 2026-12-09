@@ -37,6 +37,7 @@ mod email;
 mod exchange;
 mod crypto;
 mod gossip;
+mod governance;
 mod handlers;
 mod hermes_log;
 mod http;
@@ -326,6 +327,7 @@ async fn main() {
         .route("/api/public/stats", get(public_stats_handler))
         .route("/api/citizens", post(session_citizens_handler))
         .route("/health", get(health_handler))
+        .route("/governance/mobilization", get(governance::get_mobilization))
         .route("/algonism/identity", get(algonism::identity_handler))
         .route("/algonism/awaken", get(algonism::awaken_handler))
         .route("/algonism/documents", get(algonism::documents_catalog_handler))
@@ -402,6 +404,12 @@ async fn main() {
         .route("/votes", post(votes::create_vote))
         .route("/votes", get(votes::list_votes))
         .route("/votes/finalize", post(votes::finalize_vote))
+        .route("/governance/veto", post(governance::cast_veto))
+        .route("/governance/confirm", post(governance::confirm_change))
+        .route("/governance/consensus/:change_id", get(governance::consensus_status))
+        .route("/governance/mobilization", post(governance::set_mobilization))
+        .route("/governance/inactive", get(governance::list_inactive))
+        .route("/governance/adopt-law", post(governance::adopt_law))
         .route("/exchange/requests", post(exchange::create_request))
         .route("/exchange/requests", get(exchange::list_requests))
         .route(

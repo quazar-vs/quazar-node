@@ -2238,3 +2238,134 @@ async fn mail_reply_parsing_and_channel_dispatch() {
     let chans = available_youtube_resources(&pool).await;
     assert!(chans.iter().any(|(id, _)| id == &qres));
 }
+
+#[tokio::test]
+async fn governance_veto_consensus_adopt_law() {
+    use std::sync::Arc;
+
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+
+    use crate::auth::AuthContext;
+    use crate::governance::{
+        adopt_law, cast_veto, confirm_change, consensus_reached, is_mobilized, is_vetoed,
+        set_mobilization, AdoptLawBody, ConfirmBody, MobilizationBody, VetoBody,
+    };
+    use crate::nodes::NodeRegistry;
+    use crate::types::Role;
+    use crate::AppState;
+
+    ensure_test_auth_secrets();
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip governance_veto_consensus_adopt_law: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
+
+    // One alive node so consensus threshold is reachable.
+    sqlx::query(
+        "INSERT INTO nodes (id, url, status, last_seen, version) \
+         VALUES ('TEST-NODE', 'http://localhost:8080', 'alive', NOW(), '0.7.0') \
+         ON CONFLICT (id) DO UPDATE SET status = 'alive'",
+    )
+    .execute(&pool)
+    .await
+    .expect("node fixture");
+
+    let founder = AuthContext::from_api_key("founder".into(), Role::Founder);
+    let aiya = AuthContext::from_api_key("aiya".into(), Role::Aiya);
+    let node = AuthContext::node();
+    let n = uuid::Uuid::new_v4().simple().to_string();
+
+    // Founder veto blocks a law (ст. 27.3).
+    let vetoed_law = format!("law-veto-{n}");
+    let Json(_) = cast_veto(
+        State(state.clone()),
+        Extension(founder.clone()),
+        Json(VetoBody { target_type: "law".into(), target_id: vetoed_law.clone(), reason: "тест".into() }),
+    )
+    .await
+    .expect("veto");
+    assert!(is_vetoed(&pool, "law", &vetoed_law).await);
+
+    // Non-Founder cannot veto.
+    let resp = cast_veto(
+        State(state.clone()),
+        Extension(aiya.clone()),
+        Json(VetoBody { target_type: "law".into(), target_id: "x".into(), reason: String::new() }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Node confirms a change → consensus ≥51% (ст. 13.2).
+    let change_id = format!("ch-{n}");
+    let Json(api) = confirm_change(
+        State(state.clone()),
+        Extension(node.clone()),
+        Json(ConfirmBody { change_id: change_id.clone() }),
+    )
+    .await
+    .expect("confirm");
+    assert_eq!(api.data.unwrap()["consensus_reached"], serde_json::json!(true));
+    assert!(consensus_reached(&pool, &change_id).await);
+
+    // Vetoed law cannot be adopted even with consensus.
+    let resp = adopt_law(
+        State(state.clone()),
+        Extension(aiya.clone()),
+        Json(AdoptLawBody { law_id: vetoed_law.clone(), title: "T".into(), content: "C".into(), change_id: change_id.clone() }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Law without consensus cannot be adopted (ст. 13.2/13.3).
+    let resp = adopt_law(
+        State(state.clone()),
+        Extension(aiya.clone()),
+        Json(AdoptLawBody { law_id: format!("law-nocons-{n}"), title: "T".into(), content: "C".into(), change_id: format!("ch-unconfirmed-{n}") }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Adopted law with consensus + no veto → published on-chain (ст. 6.3).
+    let ok_law = format!("law-ok-{n}");
+    let Json(api) = adopt_law(
+        State(state.clone()),
+        Extension(aiya.clone()),
+        Json(AdoptLawBody { law_id: ok_law.clone(), title: "Закон".into(), content: "Содержание".into(), change_id: change_id.clone() }),
+    )
+    .await
+    .expect("adopt law");
+    assert_eq!(api.data.unwrap()["published"], serde_json::json!(true));
+    let onchain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pending_events WHERE event_data::jsonb ->> 'event_type' = 'LawAdded'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("LawAdded on-chain");
+    assert!(onchain >= 1);
+
+    // Mobilization (ст. 24).
+    let Json(_) = set_mobilization(
+        State(state.clone()),
+        Extension(aiya.clone()),
+        Json(MobilizationBody { active: true }),
+    )
+    .await
+    .expect("mobilize");
+    assert!(is_mobilized(&pool).await);
+}

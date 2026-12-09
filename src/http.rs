@@ -416,6 +416,15 @@ pub async fn auth_middleware(
         if let Some(response) = enforce_path_rbac(&path, &auth) {
             return response;
         }
+        // ст. 15.2: record activity for passivity tracking (fire-and-forget).
+        if !auth.role.is_candidate() {
+            if let Some(cid) = auth.citizen_id.clone() {
+                let pool = state.db.clone();
+                tokio::spawn(async move {
+                    crate::governance::touch_activity(&pool, &cid).await;
+                });
+            }
+        }
         req.extensions_mut().insert(auth);
         return next.run(req).await;
     }
