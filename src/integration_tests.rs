@@ -2495,3 +2495,70 @@ async fn email_application_to_citizenship_no_passport() {
     // Re-processing is rejected.
     assert!(process_email_application(&state, &app_id).await.is_err());
 }
+
+#[tokio::test]
+async fn communication_mirrors_citizen_channel() {
+    use std::sync::Arc;
+
+    use crate::aiya_brain::learn;
+    use crate::communication::{last_channel, respond_to_citizen, set_channel, Channel};
+    use crate::nodes::NodeRegistry;
+    use crate::AppState;
+
+    ensure_test_auth_secrets();
+
+    // Channel parsing mirrors the citizen's channel.
+    assert_eq!(Channel::from_str("site"), Some(Channel::Chat));
+    assert_eq!(Channel::from_str("app"), Some(Channel::Chat));
+    assert_eq!(Channel::from_str("почта"), Some(Channel::Email));
+    assert_eq!(Channel::from_str("youtube"), Some(Channel::YouTube));
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip communication_mirrors_citizen_channel: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let cid = format!("comm-cit-{n}");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, email) \
+         VALUES ($1, $2, '00', 'active', 'Citizen', $3, TRUE, $4)",
+    )
+    .bind(&cid)
+    .bind(format!("comm{}", &n[..8]))
+    .bind(chrono::Utc::now().timestamp())
+    .bind(format!("comm{n}@example.org"))
+    .execute(&pool)
+    .await
+    .expect("citizen fixture");
+
+    // Channel tracking.
+    set_channel(&pool, &cid, Channel::Email, Some("comm@example.org")).await;
+    assert_eq!(last_channel(&pool, &cid).await, Some(Channel::Email));
+
+    // Aiya answers via CHAT (mirrors the citizen's chat channel), reply from memory.
+    let q = format!("вопрос чата {n}");
+    learn(&state, &q, "ответ в чате", "manual", None).await.expect("learn");
+    let out = respond_to_citizen(&state, &cid, &q, Channel::Chat, None).await.expect("respond");
+    assert_eq!(out["channel"], serde_json::json!("chat"));
+    assert_eq!(out["answer"], serde_json::json!("ответ в чате"));
+    assert_eq!(last_channel(&pool, &cid).await, Some(Channel::Chat));
+
+    // The reply landed in the chat room as the system bot.
+    let bot_msgs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_messages WHERE citizen_id = 'system_bot' AND content = 'ответ в чате'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("bot message");
+    assert!(bot_msgs >= 1);
+}

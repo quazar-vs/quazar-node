@@ -32,6 +32,7 @@ mod citizen;
 mod city_pass;
 mod citizenship_application;
 mod citizenship_portal;
+mod communication;
 mod db;
 mod email;
 mod exchange;
@@ -494,6 +495,9 @@ async fn main() {
         .route("/applications/email", get(application_intake::list_email_applications))
         .route("/applications/email/parse", post(application_intake::parse_email_handler))
         .route("/applications/email/:id/process", post(application_intake::process_email_application_handler))
+        .route("/communicate/respond", post(communication::respond_handler))
+        .route("/communicate/notify", post(communication::notify_handler))
+        .route("/communicate/channel/:citizen_id", get(communication::channel_handler))
         .route("/agents/messages", post(agents::post_agent_message))
         .route("/agents/lawyer/impulse", post(agents::post_lawyer_impulse))
         .route(
