@@ -375,8 +375,20 @@ pub async fn answer_mail_items(
     for item in items {
         let subject = item["subject"].as_str().unwrap_or("").trim();
         let from = item["from"].as_str().unwrap_or("");
+        let body = item["body"].as_str().unwrap_or("");
         let Some(addr) = extract_email_addr(from) else { continue };
         if subject.is_empty() {
+            continue;
+        }
+        // Recognize an application first; otherwise treat the mail as a question.
+        if let Some(data) = crate::application_intake::parse_application(subject, body, from) {
+            if crate::application_intake::intake_application(state, &data, subject).await.is_ok() {
+                processed += 1;
+                let _ = record_experience(
+                    state, "intake_application", Some("email"), None, Some(subject), "application_queued",
+                )
+                .await;
+            }
             continue;
         }
         if let Ok(out) = answer(state, subject).await {

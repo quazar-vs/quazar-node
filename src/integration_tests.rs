@@ -2369,3 +2369,66 @@ async fn governance_veto_consensus_adopt_law() {
     .expect("mobilize");
     assert!(is_mobilized(&pool).await);
 }
+
+#[tokio::test]
+async fn email_application_parser_and_intake() {
+    use std::sync::Arc;
+
+    use crate::application_intake::{intake_application, is_application, parse_application};
+    use crate::nodes::NodeRegistry;
+    use crate::AppState;
+
+    ensure_test_auth_secrets();
+
+    // Pure parser: recognition + extraction.
+    assert!(is_application("Заявка на гражданство", ""));
+    assert!(!is_application("Вопрос про магазин", "привет"));
+
+    let body = "Заявка на гражданство\nИмя: alice\nEmail: alice@example.org\nВклад: разработка кода";
+    let data = parse_application("Заявка на гражданство", body, "").expect("parse");
+    assert_eq!(data.name, "alice");
+    assert_eq!(data.email, "alice@example.org");
+    assert_eq!(data.reason, "разработка кода");
+
+    // Email falls back to the From header.
+    let data2 = parse_application("Заявка", "Имя: bob\nВклад: дизайн", "Bob <bob@example.org>").expect("parse from");
+    assert_eq!(data2.email, "bob@example.org");
+
+    // Not an application → None.
+    assert!(parse_application("Вопрос", "сколько стоит магазин?", "x@y.com").is_none());
+
+    // Intake queues the application + records on-chain.
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip email_application_parser_and_intake (DB part): PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let data = crate::application_intake::ApplicationData {
+        name: format!("app{n}"),
+        email: format!("app{n}@example.org"),
+        reason: "вклад".into(),
+    };
+    let id = intake_application(&state, &data, "Заявка на гражданство").await.expect("intake");
+    let status: String = sqlx::query_scalar("SELECT status FROM email_applications WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("queued application");
+    assert_eq!(status, "new");
+    let onchain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pending_events WHERE event_data::jsonb ->> 'event_type' = 'CitizenRequested'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("on-chain");
+    assert!(onchain >= 1);
+}
