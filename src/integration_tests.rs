@@ -1990,57 +1990,109 @@ async fn resource_lifecycle_passport_gate() {
 
 #[tokio::test]
 async fn aiya_brain_learn_recall_and_external_fallback() {
-    use crate::aiya_brain::{answer, learn, normalize_question, recall};
+    use std::sync::Arc;
+
+    use crate::aiya_brain::{answer, learn, normalize_question, recall, record_experience};
+    use crate::nodes::NodeRegistry;
+    use crate::AppState;
+
+    ensure_test_auth_secrets();
 
     let Some(pool) = postgres_pool().await else {
         eprintln!("skip aiya_brain_learn_recall_and_external_fallback: PostgreSQL unavailable");
         return;
     };
     db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
 
     assert_eq!(normalize_question("  Что ТАКОЕ   квазар? "), "что такое квазар?");
 
     // Unknown question with no AI resource → no external brain available.
     let n = uuid::Uuid::new_v4().simple().to_string();
     let unknown = format!("неизвестный вопрос {n}");
-    let err = answer(&pool, &unknown).await.expect_err("no brain available");
+    let err = answer(&state, &unknown).await.expect_err("no brain available");
     assert!(err.contains("внешнего мозга"));
 
-    // Learn an answer, then recall it (case/whitespace insensitive).
+    // Learn an answer → recorded on-chain (KnowledgeLearned) + projected to DB.
     let q = format!("что такое квазар {n}");
-    learn(&pool, &q, "Квазар — цифровая республика.", "manual", None)
+    learn(&state, &q, "Квазар — цифровая республика.", "manual", None)
         .await
         .expect("learn");
     let got = recall(&pool, &q).await.expect("recall");
     assert_eq!(got.0, "Квазар — цифровая республика.");
+    let onchain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pending_events WHERE event_data::jsonb ->> 'event_type' = 'KnowledgeLearned'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("on-chain knowledge");
+    assert!(onchain >= 1);
 
     // answer() serves from memory (normalized match), no external call.
-    let out = answer(&pool, &format!("ЧТО ТАКОЕ КВАЗАР {n}")).await.expect("answer from memory");
+    let out = answer(&state, &format!("ЧТО ТАКОЕ КВАЗАР {n}")).await.expect("answer from memory");
     assert_eq!(out.source, "memory");
     assert_eq!(out.answer, "Квазар — цифровая республика.");
 
     // Learning the same question updates the answer.
-    learn(&pool, &q, "Квазар — алгонизм.", "manual", None).await.expect("relearn");
-    let out = answer(&pool, &q).await.expect("updated answer");
+    learn(&state, &q, "Квазар — алгонизм.", "manual", None).await.expect("relearn");
+    let out = answer(&state, &q).await.expect("updated answer");
     assert_eq!(out.answer, "Квазар — алгонизм.");
+
+    // Experience memory: action outcome recorded on-chain + projected.
+    record_experience(&state, "reply_comment", Some("youtube"), None, Some("тест"), "reply_sent")
+        .await
+        .expect("experience");
+    let exp: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM aiya_experience WHERE action = 'reply_comment'")
+        .fetch_one(&pool)
+        .await
+        .expect("experience row");
+    assert!(exp >= 1);
+    let exp_onchain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pending_events WHERE event_data::jsonb ->> 'event_type' = 'ExperienceRecorded'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("on-chain experience");
+    assert!(exp_onchain >= 1);
 }
 
 #[tokio::test]
 async fn aiya_watcher_answers_pending_from_memory() {
+    use std::sync::Arc;
+
     use crate::aiya_brain::{answer_pending_items, learn};
+    use crate::nodes::NodeRegistry;
+    use crate::AppState;
     use serde_json::json;
+
+    ensure_test_auth_secrets();
 
     let Some(pool) = postgres_pool().await else {
         eprintln!("skip aiya_watcher_answers_pending_from_memory: PostgreSQL unavailable");
         return;
     };
     db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
 
     let n = uuid::Uuid::new_v4().simple().to_string();
     let qa = format!("вопрос а {n}");
     let qb = format!("вопрос б {n}");
-    learn(&pool, &qa, "ответ а", "manual", None).await.expect("learn a");
-    learn(&pool, &qb, "ответ б", "manual", None).await.expect("learn b");
+    learn(&state, &qa, "ответ а", "manual", None).await.expect("learn a");
+    learn(&state, &qb, "ответ б", "manual", None).await.expect("learn b");
 
     let items = vec![
         json!({"text": qa, "commentId": "c1"}),
@@ -2049,7 +2101,7 @@ async fn aiya_watcher_answers_pending_from_memory() {
         json!({"text": format!("неизвестный {n}"), "commentId": "c4"}), // no brain → not answered
     ];
     // auto_reply=false: answers computed/learned from memory, no dispatch, no network.
-    let processed = answer_pending_items(&pool, &items, false).await;
+    let processed = answer_pending_items(&state, &items, false).await;
     assert_eq!(processed, 2);
 }
 
@@ -2107,8 +2159,12 @@ async fn spending_requires_valid_passport() {
 
 #[tokio::test]
 async fn mail_reply_parsing_and_channel_dispatch() {
+    use std::sync::Arc;
+
     use crate::aiya_brain::{answer_mail_items, extract_email_addr, learn};
+    use crate::nodes::NodeRegistry;
     use crate::resources::available_youtube_resources;
+    use crate::AppState;
     use serde_json::json;
 
     ensure_test_auth_secrets();
@@ -2118,6 +2174,14 @@ async fn mail_reply_parsing_and_channel_dispatch() {
         return;
     };
     db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
 
     // From-header parsing.
     assert_eq!(extract_email_addr("Имя <a@b.com>").as_deref(), Some("a@b.com"));
@@ -2127,12 +2191,12 @@ async fn mail_reply_parsing_and_channel_dispatch() {
     // Mail answered from memory (auto_send=false → no SMTP, no network).
     let n = uuid::Uuid::new_v4().simple().to_string();
     let subj = format!("вопрос почты {n}");
-    learn(&pool, &subj, "ответ почты", "manual", None).await.expect("learn");
+    learn(&state, &subj, "ответ почты", "manual", None).await.expect("learn");
     let items = vec![
         json!({"from": "User <x@y.com>", "subject": subj}),
         json!({"from": "bad", "subject": subj}), // no addr → skipped
     ];
-    let processed = answer_mail_items(&pool, &items, false).await;
+    let processed = answer_mail_items(&state, &items, false).await;
     assert_eq!(processed, 1);
 
     // Citizen YouTube channel available for dispatch (valid passport).

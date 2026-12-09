@@ -55,14 +55,15 @@ pub async fn recall(pool: &PgPool, question: &str) -> Option<(String, String, Op
     row
 }
 
-/// Learn (store) an answer. Upserts by normalized question.
+/// Learn an answer. Memory = blockchain: emit a KnowledgeLearned event (source of
+/// truth) and apply the DB projection immediately for fast recall.
 pub async fn learn(
-    pool: &PgPool,
+    state: &Arc<AppState>,
     question: &str,
     answer: &str,
     source: &str,
     resource_id: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), String> {
     let norm = normalize_question(question);
     let id = format!("know_{}", Uuid::new_v4());
     sqlx::query(
@@ -78,7 +79,70 @@ pub async fn learn(
     .bind(answer.trim())
     .bind(source)
     .bind(resource_id)
-    .execute(pool)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let event_id = format!("knowledge_{}", Uuid::new_v4());
+    crate::chain_events::emit_signed_event(
+        state,
+        "KnowledgeLearned",
+        "aiya",
+        "Обучение Айи",
+        &format!("Айя запомнила ответ: {}", question.trim()),
+        Some(&event_id),
+        json!({
+            "question": question.trim(),
+            "answer": answer.trim(),
+            "source": source,
+            "resource_id": resource_id,
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Record an action outcome (experience). Memory = blockchain: ExperienceRecorded
+/// event + DB projection. Aiya learns the results of external-service actions.
+pub async fn record_experience(
+    state: &Arc<AppState>,
+    action: &str,
+    resource_type: Option<&str>,
+    resource_id: Option<&str>,
+    input: Option<&str>,
+    outcome: &str,
+) -> Result<(), String> {
+    let id = format!("exp_{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO aiya_experience (id, action, resource_type, resource_id, input, outcome) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(action)
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(input)
+    .bind(outcome)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    crate::chain_events::emit_signed_event(
+        state,
+        "ExperienceRecorded",
+        "aiya",
+        "Опыт Айи",
+        &format!("Айя запомнила исход действия: {action}"),
+        Some(&id),
+        json!({
+            "experience_id": id,
+            "action": action,
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "input": input,
+            "outcome": outcome,
+        }),
+    )
     .await?;
     Ok(())
 }
@@ -131,15 +195,15 @@ pub struct AnswerOutcome {
 }
 
 /// Answer a question: recall from memory; else use an external brain and learn.
-pub async fn answer(pool: &PgPool, question: &str) -> Result<AnswerOutcome, String> {
-    if let Some((answer, _src, rid)) = recall(pool, question).await {
+pub async fn answer(state: &Arc<AppState>, question: &str) -> Result<AnswerOutcome, String> {
+    if let Some((answer, _src, rid)) = recall(&state.db, question).await {
         return Ok(AnswerOutcome { answer, source: "memory".into(), resource_id: rid });
     }
-    let (rid, rtype, key) = resources::available_ai_resource(pool)
+    let (rid, rtype, key) = resources::available_ai_resource(&state.db)
         .await
         .ok_or("нет доступного внешнего мозга (ресурс ИИ с действующим паспортом)")?;
     let answer = call_provider(&rtype, &key, question).await?;
-    let _ = learn(pool, question, &answer, "external", Some(&rid)).await;
+    let _ = learn(state, question, &answer, "external", Some(&rid)).await;
     Ok(AnswerOutcome { answer, source: "external".into(), resource_id: Some(rid) })
 }
 
@@ -162,7 +226,7 @@ pub async fn answer_handler(
     if body.question.trim().is_empty() {
         return Err(bad("question is required"));
     }
-    match answer(&state.db, &body.question).await {
+    match answer(&state, &body.question).await {
         Ok(out) => Ok(Json(ApiResponse::success(json!({
             "answer": out.answer,
             "source": out.source,
@@ -223,7 +287,7 @@ pub async fn send_reply(comment_id: &str, text: &str) -> bool {
 /// Answer each pending item via the brain (memory → external brain → learn);
 /// optionally dispatch the reply. Returns the number of items answered.
 pub async fn answer_pending_items(
-    pool: &PgPool,
+    state: &Arc<AppState>,
     items: &[serde_json::Value],
     auto_reply: bool,
 ) -> usize {
@@ -234,10 +298,20 @@ pub async fn answer_pending_items(
         if text.is_empty() || cid.is_empty() {
             continue;
         }
-        if let Ok(out) = answer(pool, text).await {
+        if let Ok(out) = answer(state, text).await {
             processed += 1;
             if auto_reply {
-                let _ = send_reply(cid, &out.answer).await;
+                let sent = send_reply(cid, &out.answer).await;
+                // Learn the outcome of the external action (experience memory).
+                let _ = record_experience(
+                    state,
+                    "reply_comment",
+                    Some("youtube"),
+                    None,
+                    Some(text),
+                    if sent { "reply_sent" } else { "reply_failed" },
+                )
+                .await;
             }
         }
     }
@@ -246,10 +320,10 @@ pub async fn answer_pending_items(
 
 /// Watcher hook: process pending replies. Auto-reply is opt-in (QUAZAR_AUTO_REPLY=1);
 /// otherwise answers are computed/learned but not dispatched (dry run).
-pub async fn process_pending_replies(pool: &PgPool) -> usize {
+pub async fn process_pending_replies(state: &Arc<AppState>) -> usize {
     let auto_reply = std::env::var("QUAZAR_AUTO_REPLY").map(|v| v == "1").unwrap_or(false);
     let items = fetch_pending().await;
-    answer_pending_items(pool, &items, auto_reply).await
+    answer_pending_items(state, &items, auto_reply).await
 }
 
 // --- Mail auto-reply (policy-gated) ---
@@ -292,7 +366,7 @@ pub async fn fetch_mail_inbox() -> Vec<serde_json::Value> {
 /// Answer each mail item via the brain; optionally send the reply via SMTP.
 /// Returns the number of items answered.
 pub async fn answer_mail_items(
-    pool: &PgPool,
+    state: &Arc<AppState>,
     items: &[serde_json::Value],
     auto_send: bool,
 ) -> usize {
@@ -305,14 +379,24 @@ pub async fn answer_mail_items(
         if subject.is_empty() {
             continue;
         }
-        if let Ok(out) = answer(pool, subject).await {
+        if let Ok(out) = answer(state, subject).await {
             processed += 1;
             if let Some(cfg) = &smtp {
-                let _ = crate::email::send_plain_email_public(
+                let sent = crate::email::send_plain_email_public(
                     cfg,
                     &addr,
                     &format!("Re: {subject}"),
                     out.answer,
+                )
+                .await
+                .is_ok();
+                let _ = record_experience(
+                    state,
+                    "reply_mail",
+                    Some("email"),
+                    None,
+                    Some(subject),
+                    if sent { "reply_sent" } else { "reply_failed" },
                 )
                 .await;
             }
@@ -323,13 +407,13 @@ pub async fn answer_mail_items(
 
 /// Watcher hook: mail auto-reply, strictly policy-gated (QUAZAR_MAIL_AUTO_REPLY=1).
 /// Canon: replies to external mail only after an explicit policy; default off.
-pub async fn process_mail_replies(pool: &PgPool) -> usize {
+pub async fn process_mail_replies(state: &Arc<AppState>) -> usize {
     let enabled = std::env::var("QUAZAR_MAIL_AUTO_REPLY").map(|v| v == "1").unwrap_or(false);
     if !enabled {
         return 0;
     }
     let items = fetch_mail_inbox().await;
-    answer_mail_items(pool, &items, true).await
+    answer_mail_items(state, &items, true).await
 }
 
 /// POST /aiya/learn — Aiya/Founder manually teaches an answer.
@@ -344,8 +428,8 @@ pub async fn learn_handler(
     if body.question.trim().is_empty() || body.answer.trim().is_empty() {
         return Err(bad("question and answer are required"));
     }
-    learn(&state.db, &body.question, &body.answer, "manual", None)
+    learn(&state, &body.question, &body.answer, "manual", None)
         .await
-        .map_err(|e| bad(e.to_string()))?;
+        .map_err(bad)?;
     Ok(Json(ApiResponse::success(json!({ "learned": true }))))
 }

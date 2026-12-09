@@ -32,6 +32,8 @@ pub async fn apply_event_projections_in_tx(
             "ElectionVoteStarted" => apply_election_vote_started(tx, event).await?,
             "ElectionVoteResult" => apply_election_vote_result(tx, event).await?,
             "ChatHistoryAdded" => apply_chat_history_added(tx, event).await?,
+            "KnowledgeLearned" => apply_knowledge_learned(tx, event).await?,
+            "ExperienceRecorded" => apply_experience_recorded(tx, event).await?,
             _ => {}
         }
     }
@@ -49,6 +51,68 @@ fn require_i64(data: &serde_json::Value, field: &str) -> Result<i64, String> {
     data.get(field)
         .and_then(|v| v.as_i64())
         .ok_or_else(|| format!("{}: missing {}", field, field))
+}
+
+/// Memory = blockchain: project a learned answer into the fast-recall projection.
+async fn apply_knowledge_learned(
+    tx: &mut Transaction<'_, Postgres>,
+    event: &Event,
+) -> Result<(), String> {
+    let question = require_str(&event.data, "question")?;
+    let answer = require_str(&event.data, "answer")?;
+    let source = event.data.get("source").and_then(|v| v.as_str()).unwrap_or("external");
+    let resource_id = event.data.get("resource_id").and_then(|v| v.as_str());
+    let norm = crate::aiya_brain::normalize_question(question);
+    let id = format!("know_{}", uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO aiya_knowledge (id, question_norm, question, answer, source, resource_id) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (question_norm) DO UPDATE \
+         SET answer = EXCLUDED.answer, source = EXCLUDED.source, \
+             resource_id = EXCLUDED.resource_id, updated_at = NOW()",
+    )
+    .bind(&id)
+    .bind(&norm)
+    .bind(question.trim())
+    .bind(answer.trim())
+    .bind(source)
+    .bind(resource_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("KnowledgeLearned projection failed: {e}"))?;
+    Ok(())
+}
+
+/// Memory = blockchain: project an action outcome into the experience projection.
+async fn apply_experience_recorded(
+    tx: &mut Transaction<'_, Postgres>,
+    event: &Event,
+) -> Result<(), String> {
+    let action = require_str(&event.data, "action")?;
+    let outcome = require_str(&event.data, "outcome")?;
+    let resource_type = event.data.get("resource_type").and_then(|v| v.as_str());
+    let resource_id = event.data.get("resource_id").and_then(|v| v.as_str());
+    let input = event.data.get("input").and_then(|v| v.as_str());
+    let id = event
+        .data
+        .get("experience_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("exp_{}", uuid::Uuid::new_v4()));
+    sqlx::query(
+        "INSERT INTO aiya_experience (id, action, resource_type, resource_id, input, outcome) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(action)
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(input)
+    .bind(outcome)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("ExperienceRecorded projection failed: {e}"))?;
+    Ok(())
 }
 
 async fn apply_citizen_added(

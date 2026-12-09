@@ -251,6 +251,9 @@ pub enum QuazarEventType {
     SvodServiceUpdated,
     SvodServiceDeactivated,
     LawyerAction,
+    /// Aiya learning recorded on-chain (memory = blockchain).
+    KnowledgeLearned,
+    ExperienceRecorded,
 }
 
 impl std::fmt::Display for QuazarEventType {
@@ -337,6 +340,8 @@ impl QuazarEventType {
             "SvodServiceUpdated" => Ok(QuazarEventType::SvodServiceUpdated),
             "SvodServiceDeactivated" => Ok(QuazarEventType::SvodServiceDeactivated),
             "LawyerAction" => Ok(QuazarEventType::LawyerAction),
+            "KnowledgeLearned" => Ok(QuazarEventType::KnowledgeLearned),
+            "ExperienceRecorded" => Ok(QuazarEventType::ExperienceRecorded),
             _ => Err(format!("Unknown event type: {}", s)),
         }
     }
@@ -364,6 +369,7 @@ impl QuazarEventType {
             "ExchangeNeedCreated","ExchangeAgentListed","ExchangeAgentDeal","ExchangeItemProcured","ExchangeEmission","LotExpired",
             "SvodServiceCreated","SvodServiceUpdated","SvodServiceDeactivated",
             "LawyerAction",
+            "KnowledgeLearned","ExperienceRecorded",
         ]
     }
 }

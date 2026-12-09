@@ -618,6 +618,16 @@ impl EventValidator {
                 Self::require_str(data, "reflex")?;
                 Ok(())
             }
+            QuazarEventType::KnowledgeLearned => {
+                Self::require_str(data, "question")?;
+                Self::require_str(data, "answer")?;
+                Ok(())
+            }
+            QuazarEventType::ExperienceRecorded => {
+                Self::require_str(data, "action")?;
+                Self::require_str(data, "outcome")?;
+                Ok(())
+            }
         }
     }
 

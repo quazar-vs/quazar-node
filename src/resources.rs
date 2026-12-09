@@ -466,12 +466,12 @@ pub async fn background_resource_watch(state: Arc<AppState>) {
         }
         // Brain ↔ watcher: answer pending comments (memory → external brain → learn),
         // reply via svyaznoy when QUAZAR_AUTO_REPLY=1.
-        let answered = crate::aiya_brain::process_pending_replies(&state.db).await;
+        let answered = crate::aiya_brain::process_pending_replies(&state).await;
         if answered > 0 {
             tracing::info!(answered, "Aiya answered pending comments");
         }
         // Mail auto-reply, strictly policy-gated (QUAZAR_MAIL_AUTO_REPLY=1).
-        let mailed = crate::aiya_brain::process_mail_replies(&state.db).await;
+        let mailed = crate::aiya_brain::process_mail_replies(&state).await;
         if mailed > 0 {
             tracing::info!(mailed, "Aiya answered mail");
         }
