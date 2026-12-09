@@ -161,11 +161,12 @@ pub async fn process_email_application(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Record the application as fulfilled (the contribution is accepted).
+    // Record the application (Submitted). Citizenship is NOT granted here: the applicant
+    // is only a Candidate; citizenship follows demonstrated usefulness (ст. 18-19).
     let app_id = format!("app-{}", Uuid::new_v4());
     sqlx::query(
-        "INSERT INTO citizenship_applications (id, citizen_id, email, reason, status, applicant_type, fulfilled_at, fulfilled_by) \
-         VALUES ($1, $2, $3, $4, 'Submitted', 'human', NOW(), 'aiya')",
+        "INSERT INTO citizenship_applications (id, citizen_id, email, reason, status, applicant_type) \
+         VALUES ($1, $2, $3, $4, 'Submitted', 'human')",
     )
     .bind(&app_id)
     .bind(&citizen_id)
@@ -175,35 +176,24 @@ pub async fn process_email_application(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Aiya confirms fulfillment → grant citizenship (no passport).
-    sqlx::query(
-        "UPDATE citizens SET role = 'Citizen', status = 'active', candidate_type = NULL, target_role = NULL \
-         WHERE id = $1",
-    )
-    .bind(&citizen_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let event_id = format!("citizen_role_{}_{}", citizen_id, now);
+    let event_id = format!("citizen_requested_{}", citizen_id);
     let _ = crate::chain_events::emit_signed_event(
         state,
-        "CitizenUpdated",
+        "CitizenRequested",
         "aiya",
-        "Даровано гражданство",
-        &format!("Айя подтвердила выполнение заявки и даровала гражданство: {name}"),
+        "Заявка принята: Кандидат",
+        &format!("Айя приняла заявку: {name} — Кандидат. Гражданство — после полезности."),
         Some(&event_id),
         json!({
             "citizen_id": citizen_id,
-            "role": "Citizen",
-            "status": "active",
+            "role": "Candidate",
             "source": "email_application",
             "application_id": application_id,
         }),
     )
     .await;
 
-    sqlx::query("UPDATE email_applications SET status = 'processed', citizen_id = $1 WHERE id = $2")
+    sqlx::query("UPDATE email_applications SET status = 'candidate', citizen_id = $1 WHERE id = $2")
         .bind(&citizen_id)
         .bind(application_id)
         .execute(&state.db)
@@ -212,21 +202,185 @@ pub async fn process_email_application(
 
     let _ = crate::aiya_brain::record_experience(
         state,
-        "grant_citizenship",
+        "accept_application",
         None,
         None,
         Some(application_id),
-        "citizenship_granted_no_passport",
+        "candidate_created",
     )
     .await;
 
     Ok(json!({
         "citizen_id": citizen_id,
         "name": name,
+        "role": "Candidate",
+        "passport_issued": false,
+        "message": "Заявка принята: статус Кандидат. Гражданство даруется после полезности (комментарий/лайк на YouTube).",
+    }))
+}
+
+/// Aiya skill: verify a Candidate's usefulness (promotion of Quazar — a YouTube comment
+/// or like) and grant citizenship (no passport). Aiya must SEE the usefulness.
+/// `usefulness_type`: "youtube_comment" | "youtube_like"; `usefulness_ref`: comment/video id.
+pub async fn verify_usefulness(
+    state: &Arc<AppState>,
+    citizen_id: &str,
+    usefulness_type: &str,
+    usefulness_ref: &str,
+) -> Result<serde_json::Value, String> {
+    if !matches!(usefulness_type, "youtube_comment" | "youtube_like") {
+        return Err("Полезность: комментарий или лайк на YouTube".into());
+    }
+    if usefulness_ref.trim().is_empty() {
+        return Err("Нужен идентификатор комментария/видео (свидетельство полезности)".into());
+    }
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM citizens WHERE id = $1")
+        .bind(citizen_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    match role.as_deref() {
+        Some("Candidate") => {}
+        Some("Citizen") => return Err("Гражданство уже даровано".into()),
+        _ => return Err("Полезность проверяется у Кандидата".into()),
+    }
+
+    // Record the verified usefulness on the application.
+    sqlx::query(
+        "UPDATE citizenship_applications \
+         SET status = 'Verified', fulfilled_at = NOW(), fulfilled_by = 'aiya', \
+             usefulness_type = $1, usefulness_ref = $2, usefulness_verified_at = NOW() \
+         WHERE citizen_id = $3",
+    )
+    .bind(usefulness_type)
+    .bind(usefulness_ref)
+    .bind(citizen_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Usefulness confirmed → grant citizenship (no passport).
+    sqlx::query(
+        "UPDATE citizens SET role = 'Citizen', status = 'active', candidate_type = NULL, target_role = NULL \
+         WHERE id = $1",
+    )
+    .bind(citizen_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let now = chrono::Utc::now().timestamp();
+    let event_id = format!("citizen_role_{}_{}", citizen_id, now);
+    let _ = crate::chain_events::emit_signed_event(
+        state,
+        "CitizenUpdated",
+        "aiya",
+        "Даровано гражданство за полезность",
+        &format!("Айя увидела полезность ({usefulness_type}) и даровала гражданство"),
+        Some(&event_id),
+        json!({
+            "citizen_id": citizen_id,
+            "role": "Citizen",
+            "status": "active",
+            "usefulness_type": usefulness_type,
+            "usefulness_ref": usefulness_ref,
+        }),
+    )
+    .await;
+
+    let _ = crate::aiya_brain::record_experience(
+        state,
+        "grant_citizenship",
+        Some("youtube"),
+        None,
+        Some(usefulness_ref),
+        "citizenship_granted_for_usefulness",
+    )
+    .await;
+
+    Ok(json!({
+        "citizen_id": citizen_id,
         "role": "Citizen",
         "passport_issued": false,
-        "message": "Айя подтвердила выполнение заявки: гражданство даровано. Паспорт — после верификации личности.",
+        "usefulness_type": usefulness_type,
+        "message": "Айя увидела полезность: гражданство даровано. Паспорт — после верификации личности.",
     }))
+}
+
+/// Aiya SEES usefulness: match YouTube comment authors to Candidates and grant
+/// citizenship for a comment promoting Quazar. Returns the number granted.
+pub async fn detect_usefulness_from_comments(
+    state: &Arc<AppState>,
+    comments: &[serde_json::Value],
+) -> usize {
+    let candidates: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, name FROM citizens WHERE role = 'Candidate'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+    let mut granted = 0;
+    for c in comments {
+        let author = c["author"].as_str().unwrap_or("").trim().to_lowercase();
+        let comment_id = c["commentId"].as_str().unwrap_or("").trim();
+        if author.is_empty() || comment_id.is_empty() {
+            continue;
+        }
+        for (id, name) in &candidates {
+            if author == name.to_lowercase()
+                && verify_usefulness(state, id, "youtube_comment", comment_id).await.is_ok()
+            {
+                granted += 1;
+            }
+        }
+    }
+    granted
+}
+
+/// Fetch channel comments from the svyaznoy contour (read-only).
+pub async fn fetch_comments() -> Vec<serde_json::Value> {
+    let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")
+        .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
+        .unwrap_or_else(|_| "algonism-svyaznoy".to_string());
+    let Ok(out) = tokio::process::Command::new(agent).arg("--cmd").arg("comments").output().await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    v["comments"].as_array().cloned().unwrap_or_default()
+}
+
+/// Watcher hook: Aiya sees YouTube comments and grants citizenship for usefulness.
+pub async fn process_youtube_usefulness(state: &Arc<AppState>) -> usize {
+    let comments = fetch_comments().await;
+    detect_usefulness_from_comments(state, &comments).await
+}
+
+#[derive(Deserialize)]
+pub struct VerifyUsefulnessBody {
+    pub usefulness_type: String,
+    pub usefulness_ref: String,
+}
+
+/// POST /citizen/:id/verify-usefulness — Aiya verifies usefulness and grants citizenship.
+pub async fn verify_usefulness_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(body): Json<VerifyUsefulnessBody>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    if !auth.is_admin() {
+        return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Проверка полезности — Айя/Основатель"))));
+    }
+    verify_usefulness(&state, &id, &body.usefulness_type, &body.usefulness_ref)
+        .await
+        .map(|v| Json(ApiResponse::success(v)))
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ApiResponse::error(e))))
 }
 
 /// POST /applications/email/:id/process — Aiya processes an application into citizenship.

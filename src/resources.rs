@@ -475,6 +475,11 @@ pub async fn background_resource_watch(state: Arc<AppState>) {
         if mailed > 0 {
             tracing::info!(mailed, "Aiya answered mail");
         }
+        // Aiya sees YouTube comments → grants citizenship for usefulness (ст. 18-19).
+        let granted = crate::application_intake::process_youtube_usefulness(&state).await;
+        if granted > 0 {
+            tracing::info!(granted, "Aiya granted citizenship for YouTube usefulness");
+        }
     }
 }
 

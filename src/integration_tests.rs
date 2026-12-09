@@ -2437,7 +2437,9 @@ async fn email_application_parser_and_intake() {
 async fn email_application_to_citizenship_no_passport() {
     use std::sync::Arc;
 
-    use crate::application_intake::{intake_application, process_email_application, ApplicationData};
+    use crate::application_intake::{
+        intake_application, process_email_application, verify_usefulness, ApplicationData,
+    };
     use crate::nodes::NodeRegistry;
     use crate::AppState;
 
@@ -2467,9 +2469,40 @@ async fn email_application_to_citizenship_no_passport() {
     };
     let app_id = intake_application(&state, &data, "Заявка на гражданство").await.expect("intake");
 
-    // Aiya processes the application → citizenship, no passport.
+    // Application → ONLY Candidate (citizenship requires usefulness).
     let out = process_email_application(&state, &app_id).await.expect("process");
     let citizen_id = out["citizen_id"].as_str().unwrap().to_string();
+    assert_eq!(out["role"], serde_json::json!("Candidate"));
+
+    let (role, status): (String, String) =
+        sqlx::query_as("SELECT role, status FROM citizens WHERE id = $1")
+            .bind(&citizen_id)
+            .fetch_one(&pool)
+            .await
+            .expect("candidate created");
+    assert_eq!(role, "Candidate");
+    assert_eq!(status, "pending");
+
+    let (app_status, linked): (String, Option<String>) =
+        sqlx::query_as("SELECT status, citizen_id FROM email_applications WHERE id = $1")
+            .bind(&app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("application status");
+    assert_eq!(app_status, "candidate");
+    assert_eq!(linked.as_deref(), Some(citizen_id.as_str()));
+
+    // Re-processing is rejected.
+    assert!(process_email_application(&state, &app_id).await.is_err());
+
+    // Usefulness not yet verified → still Candidate; invalid usefulness rejected.
+    assert!(verify_usefulness(&state, &citizen_id, "youtube_like", "").await.is_err());
+
+    // Aiya SEES usefulness (YouTube comment) → grants citizenship, no passport.
+    let out = verify_usefulness(&state, &citizen_id, "youtube_comment", "comment-123")
+        .await
+        .expect("verify usefulness");
+    assert_eq!(out["role"], serde_json::json!("Citizen"));
     assert_eq!(out["passport_issued"], serde_json::json!(false));
 
     let (role, status, passport): (String, String, bool) =
@@ -2477,23 +2510,77 @@ async fn email_application_to_citizenship_no_passport() {
             .bind(&citizen_id)
             .fetch_one(&pool)
             .await
-            .expect("citizen created");
+            .expect("citizen after usefulness");
     assert_eq!(role, "Citizen");
     assert_eq!(status, "active");
     assert!(!passport);
 
-    // Application marked processed and linked.
-    let (app_status, linked): (String, Option<String>) =
-        sqlx::query_as("SELECT status, citizen_id FROM email_applications WHERE id = $1")
-            .bind(&app_id)
+    let utype: Option<String> =
+        sqlx::query_scalar("SELECT usefulness_type FROM citizenship_applications WHERE citizen_id = $1")
+            .bind(&citizen_id)
             .fetch_one(&pool)
             .await
-            .expect("application status");
-    assert_eq!(app_status, "processed");
-    assert_eq!(linked.as_deref(), Some(citizen_id.as_str()));
+            .expect("usefulness recorded");
+    assert_eq!(utype.as_deref(), Some("youtube_comment"));
 
-    // Re-processing is rejected.
-    assert!(process_email_application(&state, &app_id).await.is_err());
+    // Already a citizen → re-grant rejected.
+    assert!(verify_usefulness(&state, &citizen_id, "youtube_like", "video-1").await.is_err());
+}
+
+#[tokio::test]
+async fn aiya_sees_youtube_usefulness() {
+    use std::sync::Arc;
+
+    use crate::application_intake::detect_usefulness_from_comments;
+    use crate::nodes::NodeRegistry;
+    use crate::AppState;
+    use serde_json::json;
+
+    ensure_test_auth_secrets();
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip aiya_sees_youtube_usefulness: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let letters: String = n.chars().filter(|c| c.is_ascii_alphabetic()).take(6).collect();
+    let name = format!("ytuse{letters}");
+    let cid = format!("yt-cit-{n}");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, candidate_type, target_role) \
+         VALUES ($1, $2, '00', 'pending', 'Candidate', $3, FALSE, 'citizenship', 'Citizen')",
+    )
+    .bind(&cid)
+    .bind(&name)
+    .bind(chrono::Utc::now().timestamp())
+    .execute(&pool)
+    .await
+    .expect("candidate");
+
+    // Aiya sees a comment by the candidate (author matches name) → grants citizenship.
+    let comments = vec![
+        json!({"author": name, "commentId": "comment-abc"}),
+        json!({"author": "someone-else", "commentId": "comment-xyz"}),
+    ];
+    let granted = detect_usefulness_from_comments(&state, &comments).await;
+    assert_eq!(granted, 1);
+
+    let role: String = sqlx::query_scalar("SELECT role FROM citizens WHERE id = $1")
+        .bind(&cid)
+        .fetch_one(&pool)
+        .await
+        .expect("role");
+    assert_eq!(role, "Citizen");
 }
 
 #[tokio::test]

@@ -64,12 +64,16 @@ async fn apply_knowledge_learned(
     let resource_id = event.data.get("resource_id").and_then(|v| v.as_str());
     let norm = crate::aiya_brain::normalize_question(question);
     let id = format!("know_{}", uuid::Uuid::new_v4());
+    // Order-aware: an older event must not overwrite a newer learned answer (the brain
+    // also upserts directly for immediate recall; async projection of an older event
+    // could otherwise clobber it).
     sqlx::query(
-        "INSERT INTO aiya_knowledge (id, question_norm, question, answer, source, resource_id) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
+        "INSERT INTO aiya_knowledge (id, question_norm, question, answer, source, resource_id, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7)) \
          ON CONFLICT (question_norm) DO UPDATE \
          SET answer = EXCLUDED.answer, source = EXCLUDED.source, \
-             resource_id = EXCLUDED.resource_id, updated_at = NOW()",
+             resource_id = EXCLUDED.resource_id, updated_at = EXCLUDED.updated_at \
+         WHERE aiya_knowledge.updated_at IS NULL OR aiya_knowledge.updated_at <= EXCLUDED.updated_at",
     )
     .bind(&id)
     .bind(&norm)
@@ -77,6 +81,7 @@ async fn apply_knowledge_learned(
     .bind(answer.trim())
     .bind(source)
     .bind(resource_id)
+    .bind(event.timestamp)
     .execute(&mut **tx)
     .await
     .map_err(|e| format!("KnowledgeLearned projection failed: {e}"))?;

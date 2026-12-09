@@ -560,6 +560,7 @@ async fn main() {
         .route("/citizen/:id/status", patch(update_status))
         .route("/citizen/:id/role", patch(update_role))
         .route("/citizen/:id/fulfill", post(fulfill_application))
+        .route("/citizen/:id/verify-usefulness", post(application_intake::verify_usefulness_handler))
         .route("/citizen/:id/verify", post(verify_identity))
         .route("/citizen/:id/approve", post(approve_citizen))
         .route("/citizen/:id/passport", post(issue_passport))
