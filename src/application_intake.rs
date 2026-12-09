@@ -6,7 +6,7 @@
 //! as a question by the brain.
 
 use axum::{
-    extract::{Extension, State},
+    extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
 };
@@ -114,6 +114,134 @@ pub async fn intake_application(
     )
     .await;
     Ok(id)
+}
+
+/// Aiya skill: receive an application, verify its fulfillment, grant citizenship
+/// (no passport). The simplest case: submitted application → citizenship, passport later.
+/// Creates a Candidate, records the fulfilled application, grants Citizen (active, no
+/// passport), records the grant on-chain and learns the outcome.
+pub async fn process_email_application(
+    state: &Arc<AppState>,
+    application_id: &str,
+) -> Result<serde_json::Value, String> {
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT from_email, name, reason, status FROM email_applications WHERE id = $1",
+    )
+    .bind(application_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((email, name, reason, status)) = row else {
+        return Err("Заявка не найдена".into());
+    };
+    if status != "new" {
+        return Err("Заявка уже обработана".into());
+    }
+
+    // Verify the application data (name must be a valid citizen name).
+    let name = crate::validator::normalize_and_validate_citizen_name(&name)
+        .map_err(|e| format!("Имя заявки некорректно: {e}"))?;
+
+    let now = chrono::Utc::now().timestamp();
+    let citizen_id = format!("citizen-{}", Uuid::new_v4());
+    let public_key = crate::citizenship_portal::generate_temp_public_key_hex();
+
+    // Create the Candidate.
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, \
+         is_digital, email_verified, email, candidate_type, target_role) \
+         VALUES ($1, $2, $3, 'pending', 'Candidate', $4, FALSE, FALSE, FALSE, $5, 'citizenship', 'Citizen')",
+    )
+    .bind(&citizen_id)
+    .bind(&name)
+    .bind(&public_key)
+    .bind(now)
+    .bind(&email)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Record the application as fulfilled (the contribution is accepted).
+    let app_id = format!("app-{}", Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO citizenship_applications (id, citizen_id, email, reason, status, applicant_type, fulfilled_at, fulfilled_by) \
+         VALUES ($1, $2, $3, $4, 'Submitted', 'human', NOW(), 'aiya')",
+    )
+    .bind(&app_id)
+    .bind(&citizen_id)
+    .bind(&email)
+    .bind(&reason)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Aiya confirms fulfillment → grant citizenship (no passport).
+    sqlx::query(
+        "UPDATE citizens SET role = 'Citizen', status = 'active', candidate_type = NULL, target_role = NULL \
+         WHERE id = $1",
+    )
+    .bind(&citizen_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let event_id = format!("citizen_role_{}_{}", citizen_id, now);
+    let _ = crate::chain_events::emit_signed_event(
+        state,
+        "CitizenUpdated",
+        "aiya",
+        "Даровано гражданство",
+        &format!("Айя подтвердила выполнение заявки и даровала гражданство: {name}"),
+        Some(&event_id),
+        json!({
+            "citizen_id": citizen_id,
+            "role": "Citizen",
+            "status": "active",
+            "source": "email_application",
+            "application_id": application_id,
+        }),
+    )
+    .await;
+
+    sqlx::query("UPDATE email_applications SET status = 'processed', citizen_id = $1 WHERE id = $2")
+        .bind(&citizen_id)
+        .bind(application_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let _ = crate::aiya_brain::record_experience(
+        state,
+        "grant_citizenship",
+        None,
+        None,
+        Some(application_id),
+        "citizenship_granted_no_passport",
+    )
+    .await;
+
+    Ok(json!({
+        "citizen_id": citizen_id,
+        "name": name,
+        "role": "Citizen",
+        "passport_issued": false,
+        "message": "Айя подтвердила выполнение заявки: гражданство даровано. Паспорт — после верификации личности.",
+    }))
+}
+
+/// POST /applications/email/:id/process — Aiya processes an application into citizenship.
+pub async fn process_email_application_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    if !auth.is_admin() {
+        return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Обработка заявок — Айя/Основатель"))));
+    }
+    match process_email_application(&state, &id).await {
+        Ok(v) => Ok(Json(ApiResponse::success(v))),
+        Err(e) => Err((StatusCode::BAD_REQUEST, Json(ApiResponse::error(e)))),
+    }
 }
 
 /// GET /applications/email — Aiya/Founder lists recognized email applications.

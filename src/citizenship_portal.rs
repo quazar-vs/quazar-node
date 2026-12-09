@@ -71,7 +71,7 @@ fn sha256_hex(value: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn generate_temp_public_key_hex() -> String {
+pub(crate) fn generate_temp_public_key_hex() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 

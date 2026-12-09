@@ -2432,3 +2432,66 @@ async fn email_application_parser_and_intake() {
     .expect("on-chain");
     assert!(onchain >= 1);
 }
+
+#[tokio::test]
+async fn email_application_to_citizenship_no_passport() {
+    use std::sync::Arc;
+
+    use crate::application_intake::{intake_application, process_email_application, ApplicationData};
+    use crate::nodes::NodeRegistry;
+    use crate::AppState;
+
+    ensure_test_auth_secrets();
+
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip email_application_to_citizenship_no_passport: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+    let state = Arc::new(AppState {
+        db: pool.clone(),
+        node_registry: Arc::new(NodeRegistry::new(pool.clone())),
+        node_id: "TEST-NODE".to_string(),
+        channel_hub: Arc::new(crate::channel::ChannelHub::new()),
+        trusted_proxies: crate::client_ip::TrustedProxyCache::new(pool.clone()),
+        dna: crate::algonism::DnaMemory::new(),
+    });
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let letters: String = n.chars().filter(|c| c.is_ascii_alphabetic()).take(6).collect();
+    let name = format!("appcit{letters}"); // letters only, ≤13
+    let data = ApplicationData {
+        name: name.clone(),
+        email: format!("{name}@example.org"),
+        reason: "вклад в код".into(),
+    };
+    let app_id = intake_application(&state, &data, "Заявка на гражданство").await.expect("intake");
+
+    // Aiya processes the application → citizenship, no passport.
+    let out = process_email_application(&state, &app_id).await.expect("process");
+    let citizen_id = out["citizen_id"].as_str().unwrap().to_string();
+    assert_eq!(out["passport_issued"], serde_json::json!(false));
+
+    let (role, status, passport): (String, String, bool) =
+        sqlx::query_as("SELECT role, status, passport_issued FROM citizens WHERE id = $1")
+            .bind(&citizen_id)
+            .fetch_one(&pool)
+            .await
+            .expect("citizen created");
+    assert_eq!(role, "Citizen");
+    assert_eq!(status, "active");
+    assert!(!passport);
+
+    // Application marked processed and linked.
+    let (app_status, linked): (String, Option<String>) =
+        sqlx::query_as("SELECT status, citizen_id FROM email_applications WHERE id = $1")
+            .bind(&app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("application status");
+    assert_eq!(app_status, "processed");
+    assert_eq!(linked.as_deref(), Some(citizen_id.as_str()));
+
+    // Re-processing is rejected.
+    assert!(process_email_application(&state, &app_id).await.is_err());
+}

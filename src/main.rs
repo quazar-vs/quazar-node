@@ -493,6 +493,7 @@ async fn main() {
         .route("/aiya/learn", post(aiya_brain::learn_handler))
         .route("/applications/email", get(application_intake::list_email_applications))
         .route("/applications/email/parse", post(application_intake::parse_email_handler))
+        .route("/applications/email/:id/process", post(application_intake::process_email_application_handler))
         .route("/agents/messages", post(agents::post_agent_message))
         .route("/agents/lawyer/impulse", post(agents::post_lawyer_impulse))
         .route(
