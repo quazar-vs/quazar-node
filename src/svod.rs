@@ -1031,8 +1031,9 @@ fn validate_svod_header(cells: &[String]) -> Result<SvodColLayout, String> {
 /// Extract machine code from description (`Код: \`idea_submit\``) or fall back to name.
 fn extract_lot_code(description: &str, name: &str) -> Result<String, String> {
     let desc = description.trim();
+    // «Код:» — 8 UTF-8 bytes (Cyrillic К/о/д are 2 bytes each), not 4.
     if let Some(idx) = desc.to_lowercase().find("код:") {
-        let rest = desc[idx + 4..].trim();
+        let rest = desc[idx + "код:".len()..].trim();
         if let Some(inner) = rest.strip_prefix('`').and_then(|s| s.split('`').next()) {
             let c = inner.trim();
             if !c.is_empty() {
