@@ -43,6 +43,9 @@ pub struct PassportBook {
     pub passport_id: String,
     pub citizen_id: String,
     pub citizen_name: String,
+    /// Статус владельца в паспорте (канон: у Основателя — «Основатель», высший статус).
+    pub role: String,
+    pub role_display: String,
     pub home_node_id: Option<String>,
     pub issued_at: i64,
     pub expires_at: i64,
@@ -169,9 +172,9 @@ pub async fn load_passport_book(
     pool: &PgPool,
     citizen_id: &str,
 ) -> Result<Option<PassportBook>, sqlx::Error> {
-    let row: Option<(String, String, Option<String>, i64, i64, bool)> = sqlx::query_as(
+    let row: Option<(String, String, String, Option<String>, i64, i64, bool)> = sqlx::query_as(
         r#"
-        SELECT p.id, c.name, p.home_node_id, p.issued_at, p.expires_at, p.is_valid
+        SELECT p.id, c.name, COALESCE(c.role, 'Citizen'), p.home_node_id, p.issued_at, p.expires_at, p.is_valid
         FROM passports p
         JOIN citizens c ON c.id = p.citizen_id
         WHERE p.citizen_id = $1 AND p.is_valid = TRUE
@@ -183,16 +186,22 @@ pub async fn load_passport_book(
     .fetch_optional(pool)
     .await?;
 
-    let Some((passport_id, citizen_name, home_node_id, issued_at, expires_at, is_valid)) = row
+    let Some((passport_id, citizen_name, role_str, home_node_id, issued_at, expires_at, is_valid)) = row
     else {
         return Ok(None);
     };
+
+    let role_display = Role::from_str(&role_str)
+        .map(|r| r.display_ru().to_string())
+        .unwrap_or_else(|| role_str.clone());
 
     let passes = list_passes_for_citizen(pool, citizen_id).await?;
     Ok(Some(PassportBook {
         passport_id,
         citizen_id: citizen_id.to_string(),
         citizen_name,
+        role: role_str,
+        role_display,
         home_node_id,
         issued_at,
         expires_at,
