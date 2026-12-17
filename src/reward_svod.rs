@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
@@ -295,6 +295,8 @@ pub async fn compute_action_reward(
 }
 
 /// Credit ledger + balance (internal). Prefer [`award_for_action`] — эмиссия через Агента Биржи.
+/// Candidate has no quasi balance: the earned amount is recorded in `svod_ledger`
+/// only (proof of usefulness) and credited to the balance after citizenship.
 pub async fn credit_reward_ledger(
     pool: &PgPool,
     citizen_id: &str,
@@ -306,9 +308,88 @@ pub async fn credit_reward_ledger(
     if amount == 0 {
         return Ok(0);
     }
-    let new_balance = credit_balance(pool, citizen_id, amount).await?;
-    record_ledger(pool, citizen_id, action, units, amount, ref_id).await?;
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM citizens WHERE id = $1")
+        .bind(citizen_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let new_balance = match role.as_deref() {
+        Some("Candidate") => {
+            record_ledger(pool, citizen_id, action, units, amount, ref_id).await?;
+            0
+        }
+        Some(_) => {
+            let bal = credit_balance(pool, citizen_id, amount).await?;
+            record_ledger(pool, citizen_id, action, units, amount, ref_id).await?;
+            bal
+        }
+        None => return Err("Получатель награды не найден".into()),
+    };
     Ok(new_balance)
+}
+
+/// Balance appears only with citizenship: create the quasi account and credit
+/// everything the Candidate earned per the Svod while awaiting citizenship.
+/// Idempotent: `balance_opened_at` marks the one-time transfer of Svod earnings,
+/// so repeated calls (local grant + block projection) never double-credit.
+pub async fn open_balance_on_citizenship(pool: &PgPool, citizen_id: &str) -> Result<u64, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let bal = open_balance_on_citizenship_tx(&mut tx, citizen_id).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(bal)
+}
+
+pub(crate) async fn open_balance_on_citizenship_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    citizen_id: &str,
+) -> Result<u64, String> {
+    let already_opened: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT balance_opened_at FROM citizens WHERE id = $1 FOR UPDATE",
+    )
+    .bind(citizen_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .flatten();
+
+    sqlx::query(
+        "INSERT INTO balances (citizen_id, amount) VALUES ($1, 0) \
+         ON CONFLICT (citizen_id) DO NOTHING",
+    )
+    .bind(citizen_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if already_opened.is_none() {
+        let earned: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount), 0)::BIGINT FROM svod_ledger WHERE citizen_id = $1",
+        )
+        .bind(citizen_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if earned > 0 {
+            sqlx::query("UPDATE balances SET amount = amount + $1 WHERE citizen_id = $2")
+                .bind(earned)
+                .bind(citizen_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        sqlx::query("UPDATE citizens SET balance_opened_at = NOW() WHERE id = $1")
+            .bind(citizen_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let bal: i64 = sqlx::query_scalar("SELECT amount FROM balances WHERE citizen_id = $1")
+        .bind(citizen_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(bal as u64)
 }
 
 /// Award КВАЗИ for an action — **эмиссия Агента Биржи** (реестр `ExchangeEmission`).

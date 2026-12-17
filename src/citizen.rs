@@ -2523,6 +2523,11 @@ pub async fn approve_citizen(
     .execute(&state.db)
     .await;
 
+    // The quasi balance appears only with citizenship (Svod earnings credited).
+    if let Err(e) = crate::reward_svod::open_balance_on_citizenship(&state.db, &citizen.id).await {
+        tracing::warn!(citizen_id = %citizen.id, error = %e, "balance opening on citizenship failed");
+    }
+
     let role_event = build_signed_citizen_role_event(
         &format!("citizen_role_{}_{}", citizen.id, now.timestamp()),
         &citizen.id,

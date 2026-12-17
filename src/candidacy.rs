@@ -617,6 +617,15 @@ pub async fn appoint_candidate(
     .await
     .map_err(|e| CandidacyError::Database(e.to_string()))?;
 
+    // The quasi balance appears only with citizenship (Svod earnings credited).
+    if matches!(desired, Role::Citizen) {
+        if let Err(e) =
+            crate::reward_svod::open_balance_on_citizenship(&state.db, &candidacy.citizen_id).await
+        {
+            tracing::warn!(citizen_id = %candidacy.citizen_id, error = %e, "balance opening on appointment failed");
+        }
+    }
+
     let appointed_event_id = format!("candidate_appointed_{}", candidacy_id);
     let appointed_event = build_signed_candidate_appointed_event(
         &appointed_event_id,

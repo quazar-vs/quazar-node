@@ -412,6 +412,13 @@ async fn apply_citizen_updated(
         .await
         .map_err(|e| format!("CitizenUpdated api_keys sync failed for {}: {}", citizen_id, e))?;
 
+        // The quasi balance appears only with citizenship (also on peer nodes).
+        if matches!(role, Role::Citizen) {
+            crate::reward_svod::open_balance_on_citizenship_tx(tx, citizen_id)
+                .await
+                .map_err(|e| format!("CitizenUpdated balance opening failed for {}: {}", citizen_id, e))?;
+        }
+
         tracing::info!(
             citizen_id = %citizen_id,
             role = %role.as_str(),

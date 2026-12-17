@@ -789,6 +789,11 @@ async fn update_application_review_status(
             return response::internal_error(format!("Failed to commit application approval: {e}"));
         }
 
+        // The quasi balance appears only with citizenship.
+        if let Err(e) = crate::reward_svod::open_balance_on_citizenship(&state.db, &citizen_id).await {
+            tracing::warn!(citizen_id = %citizen_id, error = %e, "balance opening on citizenship failed");
+        }
+
         let mut citizen_added = build_citizen_added_event(
             &format!("citizen_add_{}", citizen_id),
             &citizen_id,

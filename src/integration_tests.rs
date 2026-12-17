@@ -2495,15 +2495,44 @@ async fn email_application_to_citizenship_no_passport() {
     // Re-processing is rejected.
     assert!(process_email_application(&state, &app_id).await.is_err());
 
-    // Usefulness not yet verified → still Candidate; invalid usefulness rejected.
-    assert!(verify_usefulness(&state, &citizen_id, "youtube_like", "").await.is_err());
+    // No Svod reward yet → no usefulness → still Candidate.
+    assert!(verify_usefulness(&state, &citizen_id).await.is_err());
 
-    // Aiya SEES usefulness (YouTube comment) → grants citizenship, no passport.
-    let out = verify_usefulness(&state, &citizen_id, "youtube_comment", "comment-123")
+    // The Candidate performs a rewarded Svod action: the ledger records the
+    // earnings, but NO balance appears while the role is Candidate.
+    let bal = crate::reward_svod::credit_reward_ledger(&pool, &citizen_id, "comment", 1, 10, Some("comment-123"))
         .await
-        .expect("verify usefulness");
+        .expect("svod reward");
+    assert_eq!(bal, 0);
+    let has_balance: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM balances WHERE citizen_id = $1)")
+            .bind(&citizen_id)
+            .fetch_one(&pool)
+            .await
+            .expect("balance check");
+    assert!(!has_balance, "Candidate must have no quasi balance");
+
+    // Aiya SEES usefulness via the Svod → grants citizenship, no passport;
+    // the quasi balance appears only now, with the earned amount credited.
+    let out = verify_usefulness(&state, &citizen_id).await.expect("verify usefulness");
     assert_eq!(out["role"], serde_json::json!("Citizen"));
     assert_eq!(out["passport_issued"], serde_json::json!(false));
+    assert_eq!(out["usefulness_type"], serde_json::json!("comment"));
+    assert_eq!(out["quasi_awarded"], serde_json::json!(10));
+    assert_eq!(out["balance"], serde_json::json!(10));
+
+    let balance: i64 = sqlx::query_scalar("SELECT amount FROM balances WHERE citizen_id = $1")
+        .bind(&citizen_id)
+        .fetch_one(&pool)
+        .await
+        .expect("balance after citizenship");
+    assert_eq!(balance, 10);
+
+    // Re-opening is idempotent: no double credit of Svod earnings.
+    let again = crate::reward_svod::open_balance_on_citizenship(&pool, &citizen_id)
+        .await
+        .expect("reopen balance");
+    assert_eq!(again, 10);
 
     let (role, status, passport): (String, String, bool) =
         sqlx::query_as("SELECT role, status, passport_issued FROM citizens WHERE id = $1")
@@ -2521,25 +2550,24 @@ async fn email_application_to_citizenship_no_passport() {
             .fetch_one(&pool)
             .await
             .expect("usefulness recorded");
-    assert_eq!(utype.as_deref(), Some("youtube_comment"));
+    assert_eq!(utype.as_deref(), Some("comment"));
 
     // Already a citizen → re-grant rejected.
-    assert!(verify_usefulness(&state, &citizen_id, "youtube_like", "video-1").await.is_err());
+    assert!(verify_usefulness(&state, &citizen_id).await.is_err());
 }
 
 #[tokio::test]
-async fn aiya_sees_youtube_usefulness() {
+async fn aiya_sees_svod_usefulness() {
     use std::sync::Arc;
 
-    use crate::application_intake::detect_usefulness_from_comments;
+    use crate::application_intake::process_svod_usefulness;
     use crate::nodes::NodeRegistry;
     use crate::AppState;
-    use serde_json::json;
 
     ensure_test_auth_secrets();
 
     let Some(pool) = postgres_pool().await else {
-        eprintln!("skip aiya_sees_youtube_usefulness: PostgreSQL unavailable");
+        eprintln!("skip aiya_sees_svod_usefulness: PostgreSQL unavailable");
         return;
     };
     db::run_migrations(&pool).await.expect("migrations");
@@ -2554,8 +2582,8 @@ async fn aiya_sees_youtube_usefulness() {
 
     let n = uuid::Uuid::new_v4().simple().to_string();
     let letters: String = n.chars().filter(|c| c.is_ascii_alphabetic()).take(6).collect();
-    let name = format!("ytuse{letters}");
-    let cid = format!("yt-cit-{n}");
+    let name = format!("svuse{letters}");
+    let cid = format!("sv-cit-{n}");
     sqlx::query(
         "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, candidate_type, target_role) \
          VALUES ($1, $2, '00', 'pending', 'Candidate', $3, FALSE, 'citizenship', 'Citizen')",
@@ -2567,13 +2595,35 @@ async fn aiya_sees_youtube_usefulness() {
     .await
     .expect("candidate");
 
-    // Aiya sees a comment by the candidate (author matches name) → grants citizenship.
-    let comments = vec![
-        json!({"author": name, "commentId": "comment-abc"}),
-        json!({"author": "someone-else", "commentId": "comment-xyz"}),
-    ];
-    let granted = detect_usefulness_from_comments(&state, &comments).await;
-    assert_eq!(granted, 1);
+    // Application required: usefulness is verified against the application record.
+    sqlx::query(
+        "INSERT INTO citizenship_applications (id, citizen_id, email, reason, status, applicant_type) \
+         VALUES ($1, $2, $3, 'вклад', 'Submitted', 'human')",
+    )
+    .bind(format!("app-{n}"))
+    .bind(&cid)
+    .bind(format!("{name}@example.org"))
+    .execute(&pool)
+    .await
+    .expect("application");
+
+    // Candidate without Svod earnings: not granted.
+    assert!(crate::application_intake::verify_usefulness(&state, &cid).await.is_err());
+
+    // Rewarded Svod action recorded (ledger only, no balance for a Candidate).
+    crate::reward_svod::credit_reward_ledger(&pool, &cid, "comment", 1, 10, Some("comment-svod"))
+        .await
+        .expect("svod reward");
+    let has_balance: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM balances WHERE citizen_id = $1)")
+            .bind(&cid)
+            .fetch_one(&pool)
+            .await
+            .expect("balance check");
+    assert!(!has_balance, "Candidate must have no quasi balance");
+
+    // Aiya SEES usefulness via the Svod (background sweep) → citizenship + balance.
+    process_svod_usefulness(&state).await;
 
     let role: String = sqlx::query_scalar("SELECT role FROM citizens WHERE id = $1")
         .bind(&cid)
@@ -2581,6 +2631,13 @@ async fn aiya_sees_youtube_usefulness() {
         .await
         .expect("role");
     assert_eq!(role, "Citizen");
+
+    let balance: i64 = sqlx::query_scalar("SELECT amount FROM balances WHERE citizen_id = $1")
+        .bind(&cid)
+        .fetch_one(&pool)
+        .await
+        .expect("balance after citizenship");
+    assert_eq!(balance, 10);
 }
 
 #[tokio::test]

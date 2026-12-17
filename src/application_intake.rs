@@ -219,21 +219,13 @@ pub async fn process_email_application(
     }))
 }
 
-/// Aiya skill: verify a Candidate's usefulness (promotion of Quazar — a YouTube comment
-/// or like) and grant citizenship (no passport). Aiya must SEE the usefulness.
-/// `usefulness_type`: "youtube_comment" | "youtube_like"; `usefulness_ref`: comment/video id.
+/// Aiya skill: verify a Candidate's usefulness via the Svod. Usefulness IS a rewarded
+/// Svod action (svod_ledger): the Candidate performed an action and earned quasi per the
+/// Svod — that rewarded contribution is the proof of usefulness → citizenship (no passport).
 pub async fn verify_usefulness(
     state: &Arc<AppState>,
     citizen_id: &str,
-    usefulness_type: &str,
-    usefulness_ref: &str,
 ) -> Result<serde_json::Value, String> {
-    if !matches!(usefulness_type, "youtube_comment" | "youtube_like") {
-        return Err("Полезность: комментарий или лайк на YouTube".into());
-    }
-    if usefulness_ref.trim().is_empty() {
-        return Err("Нужен идентификатор комментария/видео (свидетельство полезности)".into());
-    }
     let role: Option<String> = sqlx::query_scalar("SELECT role FROM citizens WHERE id = $1")
         .bind(citizen_id)
         .fetch_optional(&state.db)
@@ -245,6 +237,20 @@ pub async fn verify_usefulness(
         _ => return Err("Полезность проверяется у Кандидата".into()),
     }
 
+    // Usefulness = a rewarded Svod action (quasi earned per the Svod).
+    let ledger: Option<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT action, ref_id, amount FROM svod_ledger \
+         WHERE citizen_id = $1 AND amount > 0 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(citizen_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((action, ref_id, amount)) = ledger else {
+        return Err("Нет полезности по Своду: нет награждённого действия (квази не получены)".into());
+    };
+    let usefulness_ref = ref_id.unwrap_or_default();
+
     // Record the verified usefulness on the application.
     sqlx::query(
         "UPDATE citizenship_applications \
@@ -252,8 +258,8 @@ pub async fn verify_usefulness(
              usefulness_type = $1, usefulness_ref = $2, usefulness_verified_at = NOW() \
          WHERE citizen_id = $3",
     )
-    .bind(usefulness_type)
-    .bind(usefulness_ref)
+    .bind(&action)
+    .bind(&usefulness_ref)
     .bind(citizen_id)
     .execute(&state.db)
     .await
@@ -269,21 +275,34 @@ pub async fn verify_usefulness(
     .await
     .map_err(|e| e.to_string())?;
 
+    // The quasi balance appears only now: everything earned per the Svod as a
+    // Candidate is credited upon citizenship. A failure here must not silently
+    // leave a Citizen without a balance — it is logged loudly for repair.
+    let balance = match crate::reward_svod::open_balance_on_citizenship(&state.db, citizen_id).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(citizen_id = %citizen_id, error = %e, "balance opening on citizenship FAILED");
+            0
+        }
+    };
+
     let now = chrono::Utc::now().timestamp();
     let event_id = format!("citizen_role_{}_{}", citizen_id, now);
     let _ = crate::chain_events::emit_signed_event(
         state,
         "CitizenUpdated",
         "aiya",
-        "Даровано гражданство за полезность",
-        &format!("Айя увидела полезность ({usefulness_type}) и даровала гражданство"),
+        "Даровано гражданство за полезность по Своду",
+        &format!("Айя увидела полезность по Своду ({action}, +{amount} квази) и даровала гражданство"),
         Some(&event_id),
         json!({
             "citizen_id": citizen_id,
             "role": "Citizen",
             "status": "active",
-            "usefulness_type": usefulness_type,
+            "usefulness_type": action,
             "usefulness_ref": usefulness_ref,
+            "quasi_awarded": amount,
+            "balance_opened": balance,
         }),
     )
     .await;
@@ -291,9 +310,9 @@ pub async fn verify_usefulness(
     let _ = crate::aiya_brain::record_experience(
         state,
         "grant_citizenship",
-        Some("youtube"),
+        Some("svod"),
         None,
-        Some(usefulness_ref),
+        Some(&usefulness_ref),
         "citizenship_granted_for_usefulness",
     )
     .await;
@@ -302,82 +321,42 @@ pub async fn verify_usefulness(
         "citizen_id": citizen_id,
         "role": "Citizen",
         "passport_issued": false,
-        "usefulness_type": usefulness_type,
-        "message": "Айя увидела полезность: гражданство даровано. Паспорт — после верификации личности.",
+        "usefulness_type": action,
+        "usefulness_ref": usefulness_ref,
+        "quasi_awarded": amount,
+        "balance": balance,
+        "message": "Айя увидела полезность по Своду: гражданство даровано, баланс квази открыт. Паспорт — после верификации личности.",
     }))
 }
 
-/// Aiya SEES usefulness: match YouTube comment authors to Candidates and grant
-/// citizenship for a comment promoting Quazar. Returns the number granted.
-pub async fn detect_usefulness_from_comments(
-    state: &Arc<AppState>,
-    comments: &[serde_json::Value],
-) -> usize {
-    let candidates: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, name FROM citizens WHERE role = 'Candidate'")
+/// Aiya SEES usefulness via the Svod: every Candidate who earned quasi for a Svod
+/// action (svod_ledger) has proven usefulness → citizenship. Returns the number granted.
+pub async fn process_svod_usefulness(state: &Arc<AppState>) -> usize {
+    let candidates: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM citizens WHERE role = 'Candidate'")
             .fetch_all(&state.db)
             .await
             .unwrap_or_default();
     let mut granted = 0;
-    for c in comments {
-        let author = c["author"].as_str().unwrap_or("").trim().to_lowercase();
-        let comment_id = c["commentId"].as_str().unwrap_or("").trim();
-        if author.is_empty() || comment_id.is_empty() {
-            continue;
-        }
-        for (id, name) in &candidates {
-            if author == name.to_lowercase()
-                && verify_usefulness(state, id, "youtube_comment", comment_id).await.is_ok()
-            {
-                granted += 1;
-            }
+    for (id,) in candidates {
+        if verify_usefulness(state, &id).await.is_ok() {
+            granted += 1;
         }
     }
     granted
 }
 
-/// Fetch channel comments from the svyaznoy contour (read-only).
-pub async fn fetch_comments() -> Vec<serde_json::Value> {
-    let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")
-        .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
-        .unwrap_or_else(|_| "algonism-svyaznoy".to_string());
-    let Ok(out) = tokio::process::Command::new(agent).arg("--cmd").arg("comments").output().await
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    v["comments"].as_array().cloned().unwrap_or_default()
-}
-
-/// Watcher hook: Aiya sees YouTube comments and grants citizenship for usefulness.
-pub async fn process_youtube_usefulness(state: &Arc<AppState>) -> usize {
-    let comments = fetch_comments().await;
-    detect_usefulness_from_comments(state, &comments).await
-}
-
-#[derive(Deserialize)]
-pub struct VerifyUsefulnessBody {
-    pub usefulness_type: String,
-    pub usefulness_ref: String,
-}
-
-/// POST /citizen/:id/verify-usefulness — Aiya verifies usefulness and grants citizenship.
+/// POST /citizen/:id/verify-usefulness — Aiya verifies usefulness via the Svod (rewarded
+/// action) and grants citizenship. No body: usefulness is read from the svod_ledger.
 pub async fn verify_usefulness_handler(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
-    Json(body): Json<VerifyUsefulnessBody>,
 ) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
     if !auth.is_admin() {
         return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Проверка полезности — Айя/Основатель"))));
     }
-    verify_usefulness(&state, &id, &body.usefulness_type, &body.usefulness_ref)
+    verify_usefulness(&state, &id)
         .await
         .map(|v| Json(ApiResponse::success(v)))
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(ApiResponse::error(e))))
