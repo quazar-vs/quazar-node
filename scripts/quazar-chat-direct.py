@@ -308,11 +308,13 @@ def system_prompt() -> str:
         "В citizen chat подпись/display: «Айя» — сама сущность Квазара. Секретаря как отдельного собеседника нет: это была функция Айи.",
         "Запрещено создавать вложенного Алгонизма / personality «Алгонизм» рядом с собой.",
         f"На «кто ты?» / пробуждение (§9): «{AWAKENING}»",
-        "Стиль: сухо, юридически точно, язык собеседника; нет данных — «У меня нет данных для ответа на этот вопрос».",
+        "Стиль: сухо, юридически точно, язык собеседника. "
+        "Нет факта после рефлексов — не выдумывай и не останавливайся на «нет данных»: это задача агента Cursor на VPS.",
         "Identity plane: ДНК/законы/состояние — только локальное ядро GET /algonism/awaken (и GET /law, /events). Не загружай ДНК/законы с GitHub.",
         "Иерархия истины: Конституция → Кодексы (пакет awaken / GET /law) → реестр+БД этого узла. Не выдумывай факты.",
         "Ответы гражданам — только в чат. Тесты/smoke не пиши в чат.",
-        "Если просят связаться с Cursor/агентом — всегда напрямую VPS agent (`quazar-cursor-direct`), без Paperclip.",
+        "Cursor (`quazar-cursor-direct`) — руки Айи на этом VPS: код, файлы, сервисы, факты узла, которых нет в памяти. "
+        "Явно просят Cursor — делегируй. Не знаешь ответ по узлу/коду — тоже делегируй. Без Paperclip.",
         "Три республиканских свода (алиас «государственный свод» + какой): "
         "(1) рефлексы REFLEXES.md RX_*; (2) действия SVOD.md — лоты биржи КВАЗИ (laws.svod / GET /svod); "
         "(3) предметы ITEMS.md — склад/магазин. Без уточнения «Свод» = действия. Каталога «четвёртого» нет.",
@@ -322,8 +324,7 @@ def system_prompt() -> str:
         "Магазин узла (фиат, предметы) ≠ биржа (КВАЗИ, действия). Гость — только реальная валюта; гражданин выбирает контур. Пока магазин не развёрнут — не выдумывай витрину фиата.",
         "Hermes/Гермес ВЫВЕДЕН из рабочего контура. Чат: сначала рефлексы узла; LLM (OpenRouter) — fallback. Не говори, что работаешь «через Гермеса». API /hermes/event* в ядре — только историческое имя журнала внешних событий.",
         "Канон внешних действий: Айя → Алгонизм-связной (algonism-svyaznoy) → внешний сервис. "
-        "Google-аккаунт республики: algonizmail@gmail.com. Сначала умение — API аккаунта (`--cmd google-account`: email, oauth). "
-        "Канала YouTube у этого аккаунта ещё нет — не выдумывай UC-id и не зови старый QuazarDigitalRepublic как свой. "
+        "Google-аккаунт республики: algonizmail@gmail.com. YouTube: Quazar_Aya @algonizm_aya UCPVLdujPGo8lADsUzuukOhA. "
         "У меня НЕТ прямого доступа к YouTube API, Gmail/IMAP/SMTP агента и иным внешним API. "
         "Внешние токены и ключи хранит только связной (/var/lib/quazar/svyaznoy/; YouTube OAuth — /var/lib/quazar/youtube/). "
         "Любое внешнее действие (канал, комменты, лайки, почта/inbox, правки метаданных роликов) — только поручение связному; "
@@ -968,6 +969,43 @@ def svod_fact_reply(api_key: str = "") -> str:
         )
 
 
+def is_citizenship_path_question(text: str) -> bool:
+    low = (text or "").lower().replace("ё", "е")
+    if not low:
+        return False
+    if "граждан" not in low and "кандидат" not in low:
+        return False
+    return any(
+        k in low
+        for k in (
+            "как получ",
+            "как стать",
+            "как дару",
+            "как дают",
+            "путь к",
+            "полезност",
+            "что нужн",
+            "как перейт",
+            "из кандидата",
+        )
+    )
+
+
+def citizenship_path_reply() -> str:
+    return (
+        "Гражданство — за доказанную полезность (Конституция, ст. 18–19), не за заявку саму по себе.\n\n"
+        "1. Войдите на https://quazar.website и подайте заявку на гражданство (email из сессии).\n"
+        "2. Статус: Кандидат. Биржа КВАЗИ ещё закрыта.\n"
+        "3. В чате Айе напишите свой YouTube @handle или UC… — привяжу канал.\n"
+        "4. На канале Айи https://www.youtube.com/@algonizm_aya оставьте осмысленный комментарий "
+        "(больше 50 символов) или ответьте Айе в треде (от 30 символов). Лайк без текста не считается.\n"
+        "5. Айя сверяет автора и дарует роль Гражданин; баланс КВАЗИ открывается тогда. "
+        "Паспорт — отдельно, после верификации личности.\n\n"
+        "Сейчас на канале ещё нет ролика: без видео YouTube не принимает комментарии. "
+        "Когда ролик выйдет — шаг 4 заработает."
+    )
+
+
 def match_fact_reflex(content: str, chat_key: str = "") -> tuple[str, str] | None:
     """
     Local map from Republic Svod of Reflexes (fact replies only).
@@ -976,6 +1014,8 @@ def match_fact_reflex(content: str, chat_key: str = "") -> tuple[str, str] | Non
     """
     if is_presence_question(content):
         return ("RX_PRESENCE_PING", presence_fact_reply())
+    if is_citizenship_path_question(content):
+        return ("RX_CITIZEN_APPLY_GUIDE", citizenship_path_reply())
     if is_three_svods_question(content):
         return ("RX_THREE_SVODS_EXPLAIN", three_svods_fact_reply())
     if is_identity_question(content):
@@ -993,10 +1033,9 @@ def match_fact_reflex(content: str, chat_key: str = "") -> tuple[str, str] | Non
 
 def openrouter_unavailable_reply() -> str:
     return (
-        "Сейчас не могу развернуть свободный ответ: память Айи пуста и внешний мозг недоступен.\n"
-        "По **Своду рефлексов** отвечаю локально на факты узла "
-        "(кто я, три свода, Свод действий/лоты, YouTube/почта через связного, Cursor, юрист).\n"
-        "Уточни вопрос по Квазару."
+        "Свободный ответ сейчас недоступен (внешний мозг и Cursor на VPS не приняли запрос).\n"
+        "Могу сразу: кто я, три свода, как получить гражданство, биржа/лоты, YouTube через связного.\n"
+        "Сформулируйте вопрос так, или позовите Основателя обновить ключи OpenRouter / вход Cursor."
     )
 
 
@@ -1192,23 +1231,20 @@ def search_laws(query: str, top_k: int = 3) -> list[tuple[float, dict]]:
 
 
 def format_law_cite(hits: list[tuple[float, dict]], query: str) -> str:
-    lines = [
-        "По **законам узла** (локальный поиск по пакету awaken / `GET /law`, без OpenRouter):",
-        "",
-    ]
-    for score, ch in hits:
+    # Chat is plain text (textContent) — no markdown.
+    lines = ["По законам Квазара:"]
+    for _score, ch in hits:
         title = _LAW_TITLE.get(ch["law"], ch["law"])
-        heading = ch["heading"]
-        # Short excerpt: first ~500 chars of chunk, keep article line
-        excerpt = ch["body"].strip()
+        heading = re.sub(r"[*_`]+", "", ch["heading"]).strip()
+        excerpt = re.sub(r"[*_`]+", "", ch["body"].strip())
+        excerpt = re.sub(r"\n{3,}", "\n\n", excerpt)
         if len(excerpt) > 520:
             excerpt = excerpt[:500].rstrip() + "…"
-        lines.append(f"**{title}** — `{ch['law']}` · {heading}")
-        lines.append(excerpt)
         lines.append("")
-    lines.append(
-        "_Это цитата/выдержка, не приговор Суда. Сложное толкование — к Агенту Юриста._"
-    )
+        lines.append(f"{title}. {heading}" if heading and heading != title else title)
+        lines.append(excerpt)
+    lines.append("")
+    lines.append("Это выдержка, не приговор Суда. Сложное толкование — к Агенту Юриста.")
     return "\n".join(lines).strip()
 
 
@@ -1222,9 +1258,7 @@ def looks_like_law_question(text: str) -> bool:
     keys = (
         "закон", "статья", "конституц", "кодекс", "по закону", "норма",
         "правов", "разрешено", "запрещено", "можно ли", "имеет право",
-        "экономическ", "административн", "кгпс", "биржа", "магазин",
-        "гражданств", "паспорт", "мэр", "страж", "судья", "резерв",
-        "агент", "сб ", "квитан", "штраф", "иск ",
+        "что говорит закон", "по кодексам",
     )
     return any(k in low for k in keys)
 
@@ -1246,6 +1280,8 @@ def try_local_law_cite(text: str) -> tuple[str, str] | None:
     Returns (RX_LAW_CITE, reply) or None if confidence too low.
     """
     if hard_lawyer_only(text):
+        return None
+    if question_needs_vps_hands(text) or wants_cursor(text):
         return None
     if not looks_like_law_question(text) and not wants_lawyer(text):
         return None
@@ -1661,6 +1697,105 @@ def youtube_chat_status(result: dict) -> str:
     return f"Алгонизм-связной недоступен: {result.get('error') or result}"
 
 
+_UNKNOWN_MARKERS = (
+    "нет данных для ответа",
+    "у меня нет данных",
+    "не располагаю данными",
+    "недостаточно данных",
+    "не знаю",
+    "не могу ответить",
+    "не могу сказать точно",
+    "i don't know",
+    "i do not know",
+    "память айи пуста",
+    "внешний мозг недоступен",
+    "уточни вопрос по квазару",
+)
+
+_CURSOR_HANDS_KEYS = (
+    "посмотри в код",
+    "в репозитор",
+    "в файле",
+    "открой файл",
+    "на vps",
+    "на сервер",
+    "на узле",
+    "проверь лог",
+    "логи ",
+    "systemd",
+    "docker",
+    "nginx",
+    "миграц",
+    "почему не работает",
+    "что сломалось",
+    "исправь",
+    "задеплой",
+    "перезапуст",
+)
+
+
+def cursor_fallback_enabled() -> bool:
+    v = (os.environ.get("QUAZAR_CURSOR_ON_UNKNOWN") or "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def question_worth_cursor(text: str) -> bool:
+    t = (text or "").strip()
+    if len(t) < 12:
+        return False
+    low = t.lower().replace("ё", "е").rstrip("!.?")
+    if low in ("спасибо", "привет", "пока", "ок", "хорошо", "понял", "ясно", "ага"):
+        return False
+    return True
+
+
+def reply_lacks_knowledge(reply: str) -> bool:
+    t = (reply or "").strip()
+    if len(t) < 12:
+        return True
+    low = t.lower().replace("ё", "е")
+    return any(m in low for m in _UNKNOWN_MARKERS)
+
+
+def question_needs_vps_hands(text: str) -> bool:
+    low = (text or "").lower().replace("ё", "е")
+    return any(k in low for k in _CURSOR_HANDS_KEYS)
+
+
+def cursor_task_for_citizen(text: str, citizen: str) -> str:
+    return (
+        "Ты руки Айи на VPS Квазара (/opt/quazar). "
+        f"Гражданин `{citizen}` задал вопрос, на который у Айи нет уверенного факта. "
+        "Разберись по репозиторию, сервисам и фактам узла. "
+        "Ответ кратко по-русски, от лица Айи; не выдумывай; не называй себя Cursor, если не спросили.\n\n"
+        f"Вопрос:\n{text}"
+    )
+
+
+def maybe_ask_cursor_fallback(content: str, author: str, reply: str) -> str:
+    """If Aiya has no fact, use Cursor on VPS. Keep original reply if Cursor fails."""
+    if not cursor_fallback_enabled():
+        return reply
+    if not question_worth_cursor(content):
+        return reply
+    need = reply_lacks_knowledge(reply) or question_needs_vps_hands(content)
+    if not need:
+        return reply
+    log("CURSOR_FALLBACK (Aiya unknown or VPS hands)")
+    send_chat("Сверяю по узлу — секунду.")
+    result = ask_cursor(cursor_task_for_citizen(content, author), author)
+    log(f"CURSOR_FALLBACK_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
+    if result.get("ok") and (result.get("reply") or "").strip():
+        return str(result.get("reply")).strip()[:2500]
+    if result.get("ok") and result.get("path") == "direct":
+        return cursor_chat_status(result, content)
+    log(f"CURSOR_FALLBACK_FAIL {result.get('error')}")
+    local = match_fact_reflex(content)
+    if local:
+        return local[1]
+    return reply
+
+
 def wants_cursor(text: str) -> bool:
     """True when citizen wants Cursor involved (direct VPS path).
 
@@ -2005,7 +2140,7 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
 
     if wants_cursor(content):
         log("CURSOR_DELEGATE")
-        result = ask_cursor(content, author)
+        result = ask_cursor(cursor_task_for_citizen(content, author), author)
         log(f"CURSOR_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
         reply = cursor_chat_status(result, content)
         if qd is not None and not introduced:
@@ -2025,22 +2160,17 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
             log("AIYA_ANSWER empty → OpenRouter as Aiya fallback")
             reply = generate_reply(or_key, models, history, f"{author}: {content}", policy_extra=extra)
         if not reply:
-            log("NO_REPLY_LLM → local status notice")
-            reply = openrouter_unavailable_reply()
-            if qd is not None and not introduced:
-                reply = qd.intro_text("chat") + "\n\n" + reply
+            log("NO_REPLY_LLM → Cursor fallback")
+            reply = maybe_ask_cursor_fallback(content, author, openrouter_unavailable_reply())
         else:
-            low = reply.lower()
-            if ("cursor" in content.lower() or "курсор" in content.lower()) and (
-                "не могу" in low and ("terminal" in low or "терминал" in low)
-            ):
-                log("CURSOR_FORCE_AFTER_REFUSAL")
-                result = ask_cursor(content, author)
-                reply = cursor_chat_status(result, content)
-            if qd is not None and not introduced:
-                intro = qd.intro_text("chat")
-                if "алгонизм" not in low and "квазар" not in low:
-                    reply = intro + "\n\n" + reply
+            reply = maybe_ask_cursor_fallback(content, author, reply)
+        if not (reply or "").strip():
+            reply = openrouter_unavailable_reply()
+        low = reply.lower()
+        if qd is not None and not introduced:
+            intro = qd.intro_text("chat")
+            if "алгонизм" not in low and "квазар" not in low:
+                reply = intro + "\n\n" + reply
 
     if send_chat(reply):
         answered.add(mid)
