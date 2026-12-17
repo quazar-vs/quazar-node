@@ -394,11 +394,16 @@ async fn load_status_map(
 }
 
 fn enrich_message(row: ChatMessageRow, status_map: &HashMap<String, (String, String)>) -> PortalChatMessageView {
-    if row.citizen_id == SYSTEM_BOT_ID {
+    if row.citizen_id == SYSTEM_BOT_ID
+        || row.citizen_id == "aiya"
+        || row.citizen_name == "Айя"
+        || row.citizen_name == "Секретарь"
+        || row.citizen_name == "Секретарь Квазар"
+    {
         return PortalChatMessageView {
             message: row,
-            chat_role: "secretary".to_string(),
-            status_label: "Секретарь".to_string(),
+            chat_role: "aiya".to_string(),
+            status_label: "Айя".to_string(),
         };
     }
     let chat_role = match status_map.get(&row.citizen_id) {

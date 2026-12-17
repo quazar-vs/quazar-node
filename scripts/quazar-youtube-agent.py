@@ -10,6 +10,7 @@ Hands only: poll YouTube, report events, post replies, mail stub. Secretary deci
 
 Commands:
   --cmd status|comments|watchlist|sync-likes|pending|reply|scopes|help
+  --cmd usefulness|resolve-handle
   --cmd mail-status|mail-inbox
   --cmd reply --parent <topLevelCommentId> --text "..."
   natural language for status/comments/pending/mail
@@ -59,12 +60,21 @@ INBOX = HOME / "inbox"
 MAX_VIDEOS = int(os.environ.get("QUAZAR_YT_MAX_VIDEOS", "30"))
 MAX_PENDING = int(os.environ.get("QUAZAR_YT_MAX_PENDING", "10"))
 
-# Maximum useful YouTube Data API scopes for channel ops (force-ssl covers comments).
-WANTED_SCOPES = [
+# Account-level Google identity first; YouTube Data API after a channel exists.
+GOOGLE_ACCOUNT_SCOPES = [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+]
+YOUTUBE_SCOPES = [
     "https://www.googleapis.com/auth/youtube.force-ssl",
     "https://www.googleapis.com/auth/youtube.readonly",
-    "https://www.googleapis.com/auth/youtubepartner",
 ]
+GMAIL_SCOPES = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+]
+WANTED_SCOPES = GOOGLE_ACCOUNT_SCOPES + YOUTUBE_SCOPES + GMAIL_SCOPES
+GMAIL_READONLY = GMAIL_SCOPES[0]
 
 # Previous QuazarVS channel (suspended / legacy). Kept for docs only.
 LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
@@ -100,7 +110,7 @@ def classify_auth_error(exc: BaseException) -> str:
     if "invalid_grant" in low or "revoked" in low:
         return (
             "OAuth refresh failed (invalid_grant / revoked). "
-            "Re-login Google OAuth for the account that owns the target channel; "
+            "Re-login Google OAuth for algonizmail@gmail.com; "
             f"write token to {TOKEN}."
         )
     if "authenticateduseraccountsuspended" in low.replace(" ", "") or "suspended" in low:
@@ -112,10 +122,10 @@ def classify_auth_error(exc: BaseException) -> str:
     return msg[:400]
 
 
-def yt_build():
+def google_creds():
+    """Load/refresh OAuth token. Does not require a YouTube channel."""
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
-    from googleapiclient.discovery import build
 
     if not TOKEN.exists():
         raise RuntimeError(f"NOT_AUTHENTICATED token missing: {TOKEN}")
@@ -123,7 +133,71 @@ def yt_build():
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
         TOKEN.write_text(creds.to_json())
+        TOKEN.chmod(0o600)
+    if not creds.valid:
+        raise RuntimeError("OAuth token invalid — reauth required")
+    return creds
+
+
+def yt_build():
+    from googleapiclient.discovery import build
+
+    creds = google_creds()
     return build("youtube", "v3", credentials=creds, cache_discovery=False), creds
+
+
+def cmd_google_account() -> dict:
+    """Who is logged in to Google — account API, no YouTube channel required."""
+    try:
+        creds = google_creds()
+    except Exception as e:
+        return {"ok": False, "cmd": "google-account", "error": classify_auth_error(e)}
+    token = creds.token
+    if not token:
+        return {"ok": False, "cmd": "google-account", "error": "no access_token"}
+    try:
+        from urllib.request import Request as UrlRequest, urlopen
+
+        req = UrlRequest(
+            "https://www.googleapis.com/oauth2/v2/userinfo",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urlopen(req, timeout=20) as resp:
+            info = json.loads(resp.read().decode())
+    except Exception as e:
+        return {"ok": False, "cmd": "google-account", "error": classify_auth_error(e)}
+    email = (info.get("email") or "").strip()
+    expected = "algonizmail@gmail.com"
+    youtube_mine = None
+    try:
+        yt, _ = yt_build()
+        resp = yt.channels().list(part="id,snippet", mine=True).execute()
+        items = resp.get("items") or []
+        if items:
+            youtube_mine = {
+                "id": items[0].get("id"),
+                "title": (items[0].get("snippet") or {}).get("title"),
+            }
+    except Exception:
+        youtube_mine = None
+    return {
+        "ok": True,
+        "cmd": "google-account",
+        "email": email,
+        "email_verified": bool(info.get("verified_email")),
+        "name": info.get("name"),
+        "google_id": info.get("id"),
+        "expected_email": expected,
+        "email_match": email.lower() == expected,
+        "scopes": sorted(set(creds.scopes or [])),
+        "token_path": str(TOKEN),
+        "youtube_channel": youtube_mine,
+        "note": (
+            "Google account API OK."
+            if youtube_mine
+            else "Google account API OK. YouTube-канала у этого аккаунта ещё нет — это следующий шаг."
+        ),
+    }
 
 
 def load_state() -> dict:
@@ -630,14 +704,206 @@ def cmd_scopes() -> dict:
             "wanted": WANTED_SCOPES,
             "missing": missing,
             "note": (
-                "youtube.force-ssl достаточно для чтения/ответов на комментарии. "
-                "Полный scope youtube обычно не нужен."
+                "youtube.force-ssl достаточно для комментариев. "
+                "gmail.readonly — входящие Айи (приглашения на канал) без IMAP."
             ),
             "max_access": not missing
             or "https://www.googleapis.com/auth/youtube.force-ssl" in have,
         }
     except Exception as e:
         return {"ok": False, "cmd": "scopes", "error": classify_auth_error(e)}
+
+
+# Citizenship usefulness (SVOD comment >50 chars; reply to Aiya ≥30).
+USEFUL_TOP_MIN = 50
+USEFUL_REPLY_MIN = 30
+_SPAM_ONLY = {
+    "first", "nice", "cool", "wow", "lol", "+", "👍", "🔥",
+    "класс", "круто", "топ", "супер", "огонь", "нравится", "like", "liked",
+}
+
+
+def comment_is_useful(text: str, *, reply_to_aiya: bool) -> tuple[bool, str]:
+    t = (text or "").strip()
+    letters = sum(1 for c in t if c.isalpha())
+    if letters < 8:
+        return False, "too_few_letters"
+    if re.fullmatch(r"[\W\d_]+", t, flags=re.UNICODE):
+        return False, "no_words"
+    urls = re.findall(r"https?://\S+", t, flags=re.I)
+    if urls and (len("".join(urls)) / max(len(t), 1) > 0.5):
+        return False, "link_spam"
+    if t.lower() in _SPAM_ONLY:
+        return False, "empty_praise"
+    need = USEFUL_REPLY_MIN if reply_to_aiya else USEFUL_TOP_MIN
+    if len(t) < need:
+        return False, f"short<{need}"
+    return True, "useful"
+
+
+def cmd_resolve_handle(handle: str) -> dict:
+    h = (handle or "").strip()
+    if h.startswith("@"):
+        h = h[1:]
+    if h.lower().startswith("youtube.com/"):
+        h = h.split("/")[-1]
+    if h.lower().startswith("www.youtube.com/"):
+        h = h.split("/")[-1]
+    if not h:
+        return {"ok": False, "cmd": "resolve-handle", "error": "empty handle"}
+    try:
+        yt, _ = yt_build()
+        if re.fullmatch(r"UC[\w-]{22}", h):
+            resp = yt.channels().list(part="id,snippet", id=h).execute()
+        else:
+            resp = yt.channels().list(part="id,snippet", forHandle=h).execute()
+        items = resp.get("items") or []
+        if not items:
+            return {
+                "ok": False,
+                "cmd": "resolve-handle",
+                "handle": h,
+                "error": "channel not found",
+            }
+        it = items[0]
+        sn = it.get("snippet") or {}
+        return {
+            "ok": True,
+            "cmd": "resolve-handle",
+            "handle": h,
+            "id": it.get("id"),
+            "title": sn.get("title"),
+            "customUrl": sn.get("customUrl"),
+        }
+    except Exception as e:
+        return {"ok": False, "cmd": "resolve-handle", "error": classify_auth_error(e)}
+
+
+def cmd_usefulness() -> dict:
+    """Scan own videos: who commented / who replied to Aiya; usefulness flags."""
+    try:
+        yt, _ = yt_build()
+        ch = resolve_channel(yt)
+        my_id = ch["id"]
+        vids, skipped = list_upload_videos(yt, ch["uploadsPlaylistId"])
+        items: list[dict] = []
+        from googleapiclient.errors import HttpError
+
+        for vid in vids:
+            page = None
+            try:
+                while True:
+                    thr = (
+                        yt.commentThreads()
+                        .list(
+                            part="snippet",
+                            videoId=vid,
+                            maxResults=100,
+                            textFormat="plainText",
+                            order="time",
+                            pageToken=page,
+                        )
+                        .execute()
+                    )
+                    for t in thr.get("items") or []:
+                        sn_thr = t.get("snippet") or {}
+                        top = sn_thr["topLevelComment"]
+                        sn = top["snippet"]
+                        top_id = top["id"]
+                        aid = (sn.get("authorChannelId") or {}).get("value")
+                        we_own_top = aid == my_id
+                        text = (sn.get("textOriginal") or sn.get("textDisplay") or "")
+                        if aid and aid != my_id:
+                            useful, reason = comment_is_useful(text, reply_to_aiya=False)
+                            items.append(
+                                {
+                                    "kind": "top",
+                                    "commentId": top_id,
+                                    "videoId": vid,
+                                    "author": sn.get("authorDisplayName"),
+                                    "authorChannelId": aid,
+                                    "text": text,
+                                    "publishedAt": sn.get("publishedAt"),
+                                    "replyToAiya": False,
+                                    "useful": useful,
+                                    "reason": reason,
+                                    "event": "YoutubeCommentPosted",
+                                }
+                            )
+                        total_replies = int(sn_thr.get("totalReplyCount") or 0)
+                        if total_replies <= 0 and not we_own_top:
+                            continue
+                        try:
+                            replies = list_replies_under(yt, top_id)
+                        except HttpError:
+                            continue
+                        for it in replies:
+                            rs = it.get("snippet") or {}
+                            rid = it.get("id")
+                            raid = (rs.get("authorChannelId") or {}).get("value")
+                            if not rid or not raid or raid == my_id:
+                                continue
+                            rtext = rs.get("textOriginal") or rs.get("textDisplay") or ""
+                            useful, reason = comment_is_useful(
+                                rtext, reply_to_aiya=we_own_top
+                            )
+                            items.append(
+                                {
+                                    "kind": "thread_reply",
+                                    "commentId": rid,
+                                    "parentId": top_id,
+                                    "videoId": vid,
+                                    "author": rs.get("authorDisplayName"),
+                                    "authorChannelId": raid,
+                                    "text": rtext,
+                                    "publishedAt": rs.get("publishedAt"),
+                                    "replyToAiya": we_own_top,
+                                    "useful": useful,
+                                    "reason": reason,
+                                    "event": "YoutubeCommentReplied",
+                                }
+                            )
+                    page = thr.get("nextPageToken")
+                    if not page:
+                        break
+            except HttpError as e:
+                if is_skippable_comments_error(e):
+                    continue
+                raise
+        useful_n = sum(1 for x in items if x.get("useful"))
+        to_aiya = [x for x in items if x.get("replyToAiya")]
+        authors = sorted(
+            {
+                (x.get("authorChannelId") or "")
+                for x in items
+                if x.get("useful") and x.get("authorChannelId")
+            }
+        )
+        return {
+            "ok": True,
+            "cmd": "usefulness",
+            "channelId": my_id,
+            "channel": ch.get("title"),
+            "videosScanned": len(vids),
+            "skipped": skipped,
+            "count": len(items),
+            "usefulCount": useful_n,
+            "repliesToAiya": len(to_aiya),
+            "usefulAuthorChannelIds": authors,
+            "items": items[:80],
+            "reply": (
+                f"Полезность на {ch.get('title')}: видео={len(vids)}, "
+                f"событий={len(items)}, полезных={useful_n}, "
+                f"ответов Айе={len(to_aiya)}."
+                + (
+                    " На канале ещё нет роликов — комментарии появятся после первого видео."
+                    if not vids
+                    else ""
+                )
+            ),
+        }
+    except Exception as e:
+        return {"ok": False, "cmd": "usefulness", "error": classify_auth_error(e)}
 
 
 def cmd_pending(bootstrap: bool = False) -> dict:
@@ -798,57 +1064,168 @@ def _decode_mime_header(value: str | None) -> str:
     return " ".join(chunks).strip()
 
 
+def _gmail_scope_ok() -> tuple[bool, list[str]]:
+    try:
+        creds = google_creds()
+    except Exception:
+        return False, []
+    have = sorted(set(creds.scopes or []))
+    return GMAIL_READONLY in have, have
+
+
 def cmd_mail_status() -> dict:
-    """Check email.env presence / password set — no IMAP login required."""
+    """Gmail OAuth preferred; IMAP app-password is fallback."""
     example = SVYAZNOY_HOME / "email.env.example"
-    if not EMAIL_ENV.is_file():
-        return {
-            "ok": False,
-            "cmd": "mail-status",
-            "configured": False,
-            "path": str(EMAIL_ENV),
-            "example": str(example) if example.is_file() else None,
-            "error": f"email.env missing: {EMAIL_ENV}",
-            "reply": (
-                "Почта связного не настроена: нет "
-                f"`{EMAIL_ENV}`. Скопируй email.env.example → email.env и задай "
-                "IMAP_PASSWORD (Gmail App Password). SMTP узла в `.env` — другой контур."
-            ),
-        }
-    cfg = load_email_cfg()
-    has_pw = bool(cfg["password"])
-    ready = has_pw and bool(cfg["user"])
+    gmail_ok, scopes = _gmail_scope_ok()
+    cfg = load_email_cfg() if EMAIL_ENV.is_file() else {}
+    has_pw = bool(cfg.get("password"))
+    imap_user = (cfg.get("user") or "").strip()
+    imap_ready = has_pw and bool(imap_user)
+    transport = "gmail-api" if gmail_ok else ("imap" if imap_ready else None)
+    ready = bool(transport)
+    hint = (
+        "Почта через Gmail API (OAuth gmail.readonly). IMAP не нужен."
+        if gmail_ok
+        else (
+            "Готово к IMAP `--cmd mail-inbox`."
+            if imap_ready
+            else "Нужен OAuth с gmail.readonly (или IMAP_PASSWORD в email.env)."
+        )
+    )
     return {
         "ok": True,
         "cmd": "mail-status",
         "configured": ready,
+        "transport": transport,
+        "gmailOauth": gmail_ok,
         "path": str(EMAIL_ENV),
-        "imapHost": cfg["host"],
-        "imapPort": cfg["port"],
-        "imapUser": cfg["user"] or None,
+        "imapHost": cfg.get("host") or "imap.gmail.com",
+        "imapPort": cfg.get("port") or "993",
+        "imapUser": imap_user or "algonizmail@gmail.com",
         "passwordSet": has_pw,
+        "scopes": scopes,
+        "example": str(example) if example.is_file() else None,
         "reply": (
-            f"Почта связного: env=`{EMAIL_ENV}`; "
-            f"user={cfg['user'] or '(пусто)'}; host={cfg['host']}:{cfg['port']}; "
-            f"password={'задан' if has_pw else 'НЕ задан'}. "
-            + (
-                "Готово к `--cmd mail-inbox`."
-                if ready
-                else "Положи IMAP_PASSWORD в email.env (chmod 600)."
+            f"Почта связного: transport={transport or 'нет'}; "
+            f"gmail_oauth={gmail_ok}; imap_user={imap_user or 'algonizmail@gmail.com'}; "
+            f"imap_password={'задан' if has_pw else 'нет'}. {hint}"
+        ),
+    }
+
+
+def _gmail_headers(msg: dict) -> dict[str, str]:
+    headers = {
+        (h.get("name") or "").lower(): (h.get("value") or "")
+        for h in ((msg.get("payload") or {}).get("headers") or [])
+    }
+    date_s = headers.get("date") or ""
+    try:
+        date_iso = (
+            parsedate_to_datetime(date_s).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+    except Exception:
+        date_iso = date_s
+    return {
+        "id": msg.get("id") or "",
+        "from": _decode_mime_header(headers.get("from")),
+        "subject": _decode_mime_header(headers.get("subject")),
+        "date": date_iso,
+        "snippet": (msg.get("snippet") or "").strip(),
+    }
+
+
+def _gmail_list(service, query: str, limit: int) -> list[dict]:
+    resp = (
+        service.users()
+        .messages()
+        .list(userId="me", maxResults=limit, q=query)
+        .execute()
+    )
+    out_msgs: list[dict] = []
+    for it in resp.get("messages") or []:
+        full = (
+            service.users()
+            .messages()
+            .get(
+                userId="me",
+                id=it["id"],
+                format="metadata",
+                metadataHeaders=["From", "Subject", "Date"],
             )
+            .execute()
+        )
+        out_msgs.append(_gmail_headers(full))
+    return out_msgs
+
+
+def cmd_mail_inbox_gmail(limit: int) -> dict:
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+
+    creds = google_creds()
+    gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    try:
+        messages = _gmail_list(gmail, "", limit)
+        invites = _gmail_list(
+            gmail,
+            "from:(noreply@youtube.com OR no-reply@youtube.com) "
+            "(invite OR invitation OR приглаш OR editor OR manager "
+            "OR permission OR доступ OR channel)",
+            min(limit, 10),
+        )
+    except HttpError as e:
+        status, reason = http_error_info(e)
+        hint = (
+            "Включите Gmail API в проекте quazar-518013 и добавьте scope gmail.readonly "
+            "в Data Access, затем перелогин OAuth."
+            if "accessNotConfigured" in (reason or "") or status == 403
+            else classify_auth_error(e)
+        )
+        return {
+            "ok": False,
+            "cmd": "mail-inbox",
+            "transport": "gmail-api",
+            "error": f"Gmail API {status}: {reason}"[:400],
+            "reply": f"Алгонизм-связной: почта Gmail API — {hint}",
+        }
+    lines = [
+        f"{i + 1}. {m.get('date')} | {m.get('from')} | {m.get('subject')}"
+        for i, m in enumerate(messages)
+    ]
+    inv_lines = [
+        f"- {m.get('date')} | {m.get('subject')} | {(m.get('snippet') or '')[:180]}"
+        for m in invites
+    ]
+    return {
+        "ok": True,
+        "cmd": "mail-inbox",
+        "transport": "gmail-api",
+        "imapUser": "algonizmail@gmail.com",
+        "count": len(messages),
+        "limit": limit,
+        "messages": messages,
+        "youtubeInvites": invites,
+        "reply": (
+            f"Входящие Gmail `algonizmail@gmail.com` (последние {len(messages)}):\n"
+            + ("\n".join(lines) if lines else "(нет)")
+            + "\n\nПриглашения YouTube:\n"
+            + ("\n".join(inv_lines) if inv_lines else "(не найдено)")
         ),
     }
 
 
 def cmd_mail_inbox(limit: int = 5) -> dict:
-    """Fetch recent INBOX headers via IMAP. Password never logged."""
+    """Gmail API if OAuth has gmail.readonly; else IMAP. Password never logged."""
     limit = max(1, min(int(limit or 5), 20))
+    gmail_ok, _ = _gmail_scope_ok()
+    if gmail_ok:
+        return cmd_mail_inbox_gmail(limit)
     st = cmd_mail_status()
     if not st.get("configured"):
         st["cmd"] = "mail-inbox"
         st["ok"] = False
         if not st.get("error"):
-            st["error"] = "IMAP not configured (need IMAP_USER + IMAP_PASSWORD in email.env)"
+            st["error"] = "Gmail OAuth (gmail.readonly) or IMAP_PASSWORD required"
         st["reply"] = st.get("reply") or st["error"]
         return st
 
@@ -956,6 +1333,19 @@ def detect_cmd(text: str) -> str:
     if any(
         k in low
         for k in (
+            "гугл аккаунт",
+            "google account",
+            "google-account",
+            "кто залогинен",
+            "userinfo",
+            "oauth аккаунт",
+            "algonizmail",
+        )
+    ):
+        return "google-account"
+    if any(
+        k in low
+        for k in (
             "inbox",
             "входящ",
             "письм",
@@ -967,6 +1357,17 @@ def detect_cmd(text: str) -> str:
         return "mail-inbox"
     if any(k in low for k in ("почт", "email", "imap", "mail-status", "ящик")):
         return "mail-status"
+    if any(
+        k in low
+        for k in (
+            "полезн",
+            "usefulness",
+            "кто коммент",
+            "кто ответил",
+            "гражданств ютуб",
+        )
+    ):
+        return "usefulness"
     if any(k in low for k in ("pending", "нов", "событ", "коммент ждут", "что нового")):
         return "pending"
     if any(k in low for k in ("scope", "доступ", "oauth", "права")):
@@ -985,19 +1386,28 @@ def format_reply(cmd: str, data: dict) -> str:
         return str(data["reply"])
     if not data.get("ok") and data.get("error"):
         return f"Алгонизм-связной ошибка (`{cmd}`): {data['error']}"
+    if cmd == "google-account":
+        email = data.get("email") or "—"
+        ch = data.get("youtube_channel")
+        ch_s = f"{ch.get('title')} ({ch.get('id')})" if isinstance(ch, dict) else "канала YouTube нет"
+        return (
+            f"**Google-аккаунт Айи (связной):** {email} "
+            f"(ожидаем algonizmail@gmail.com, match={data.get('email_match')}). "
+            f"YouTube: {ch_s}. {data.get('note')}"
+        )
     if cmd == "scopes":
         return (
-            f"**Доступ Алгонизм-связной (YouTube):** channel={data.get('configuredChannelId')}; "
+            f"**Доступ Алгонизм-связной (Google/YouTube):** channel={data.get('configuredChannelId')}; "
             f"scopes={data.get('scopes')}; missing={data.get('missing')}; "
             f"max_access={data.get('max_access')}. {data.get('note')}"
         )
     if cmd == "help":
         return (
             "Алгонизм-связной (algonism-svyaznoy; legacy: quazar-youtube-agent / "
-            "algonism-youtube): YouTube — status, comments, pending "
-            "(события для Секретаря), reply, scopes, watchlist, sync-likes. "
+            "algonism-youtube): сначала Google-аккаунт (`google-account`), затем YouTube — "
+            "status, comments, pending, usefulness, reply, scopes, watchlist, sync-likes. "
             "Почта — mail-status, mail-inbox. "
-            f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine)'}. "
+            f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
     return json.dumps(data, ensure_ascii=False)[:1200]
@@ -1013,6 +1423,7 @@ def main() -> int:
     ap.add_argument(
         "--cmd",
         choices=[
+            "google-account",
             "status",
             "comments",
             "watchlist",
@@ -1024,8 +1435,11 @@ def main() -> int:
             "auto-reply-dry",
             "mail-status",
             "mail-inbox",
+            "usefulness",
+            "resolve-handle",
         ],
     )
+    ap.add_argument("--handle", default="")
     ap.add_argument("--parent", default="")
     ap.add_argument("--text", dest="reply_text", default="")
     ap.add_argument("--source-comment", default="")
@@ -1038,6 +1452,8 @@ def main() -> int:
 
     if cmd == "help":
         data = {"ok": True, "cmd": "help"}
+    elif cmd == "google-account":
+        data = cmd_google_account()
     elif cmd == "scopes":
         data = cmd_scopes()
     elif cmd == "pending":
@@ -1048,6 +1464,10 @@ def main() -> int:
         data = cmd_mail_status()
     elif cmd == "mail-inbox":
         data = cmd_mail_inbox(limit=args.limit)
+    elif cmd == "usefulness":
+        data = cmd_usefulness()
+    elif cmd == "resolve-handle":
+        data = cmd_resolve_handle(args.handle or text)
     elif cmd == "status":
         cid = configured_channel_id()
         helper_args = [cid] if cid else []

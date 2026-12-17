@@ -475,10 +475,14 @@ pub async fn background_resource_watch(state: Arc<AppState>) {
         if mailed > 0 {
             tracing::info!(mailed, "Aiya answered mail");
         }
-        // Aiya sees usefulness via the Svod (rewarded actions) → grants citizenship (ст. 18-19).
+        // Aiya sees usefulness via the Svod (rewarded actions) or YouTube comments → citizenship (ст. 18-19).
         let granted = crate::application_intake::process_svod_usefulness(&state).await;
         if granted > 0 {
             tracing::info!(granted, "Aiya granted citizenship for Svod usefulness");
+        }
+        let yt_granted = crate::application_intake::process_youtube_usefulness(&state).await;
+        if yt_granted > 0 {
+            tracing::info!(granted = yt_granted, "Aiya granted citizenship for YouTube usefulness");
         }
     }
 }

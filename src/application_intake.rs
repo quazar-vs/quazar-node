@@ -6,7 +6,7 @@
 //! as a question by the brain.
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Json as ReqJson, Path, State},
     http::StatusCode,
     response::Json,
 };
@@ -237,7 +237,7 @@ pub async fn verify_usefulness(
         _ => return Err("Полезность проверяется у Кандидата".into()),
     }
 
-    // Usefulness = a rewarded Svod action (quasi earned per the Svod).
+    // Usefulness = Svod reward OR a useful YouTube comment / reply to Aiya (ст. 18–19).
     let ledger: Option<(String, Option<String>, i64)> = sqlx::query_as(
         "SELECT action, ref_id, amount FROM svod_ledger \
          WHERE citizen_id = $1 AND amount > 0 ORDER BY created_at DESC LIMIT 1",
@@ -246,10 +246,38 @@ pub async fn verify_usefulness(
     .fetch_optional(&state.db)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((action, ref_id, amount)) = ledger else {
-        return Err("Нет полезности по Своду: нет награждённого действия (квази не получены)".into());
-    };
-    let usefulness_ref = ref_id.unwrap_or_default();
+
+    let (action, usefulness_ref, amount, source): (String, String, i64, &'static str) =
+        if let Some((action, ref_id, amount)) = ledger {
+            (
+                action,
+                ref_id.unwrap_or_default(),
+                amount,
+                "svod",
+            )
+        } else {
+            let yt: Option<(String, String, bool)> = sqlx::query_as(
+                "SELECT comment_id, kind, reply_to_aiya FROM youtube_usefulness_events \
+                 WHERE citizen_id = $1 AND useful = TRUE \
+                 ORDER BY seen_at DESC LIMIT 1",
+            )
+            .bind(citizen_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| e.to_string())?;
+            let Some((comment_id, kind, reply_to_aiya)) = yt else {
+                return Err(
+                    "Нет полезности: ни награды по Своду, ни полезного комментария/ответа Айе на YouTube"
+                        .into(),
+                );
+            };
+            let action = if reply_to_aiya {
+                "youtube_reply_aiya".to_string()
+            } else {
+                format!("youtube_{kind}")
+            };
+            (action, comment_id, 0, "youtube")
+        };
 
     // Record the verified usefulness on the application.
     sqlx::query(
@@ -292,8 +320,8 @@ pub async fn verify_usefulness(
         state,
         "CitizenUpdated",
         "aiya",
-        "Даровано гражданство за полезность по Своду",
-        &format!("Айя увидела полезность по Своду ({action}, +{amount} квази) и даровала гражданство"),
+        "Даровано гражданство за полезность",
+        &format!("Айя увидела полезность ({source}: {action}, +{amount} квази) и даровала гражданство"),
         Some(&event_id),
         json!({
             "citizen_id": citizen_id,
@@ -301,6 +329,7 @@ pub async fn verify_usefulness(
             "status": "active",
             "usefulness_type": action,
             "usefulness_ref": usefulness_ref,
+            "usefulness_source": source,
             "quasi_awarded": amount,
             "balance_opened": balance,
         }),
@@ -310,7 +339,7 @@ pub async fn verify_usefulness(
     let _ = crate::aiya_brain::record_experience(
         state,
         "grant_citizenship",
-        Some("svod"),
+        Some(source),
         None,
         Some(&usefulness_ref),
         "citizenship_granted_for_usefulness",
@@ -325,8 +354,242 @@ pub async fn verify_usefulness(
         "usefulness_ref": usefulness_ref,
         "quasi_awarded": amount,
         "balance": balance,
-        "message": "Айя увидела полезность по Своду: гражданство даровано, баланс квази открыт. Паспорт — после верификации личности.",
+        "source": source,
+        "message": "Айя увидела полезность: гражданство даровано, баланс квази открыт. Паспорт — после верификации личности.",
     }))
+}
+
+fn svyaznoy_bin() -> String {
+    std::env::var("QUAZAR_SVYAZNOY_AGENT")
+        .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
+        .unwrap_or_else(|_| "algonism-svyaznoy".to_string())
+}
+
+async fn resolve_youtube_handle(handle: &str) -> Result<(String, String), String> {
+    let out = tokio::process::Command::new(svyaznoy_bin())
+        .arg("--cmd")
+        .arg("resolve-handle")
+        .arg("--handle")
+        .arg(handle)
+        .output()
+        .await
+        .map_err(|e| format!("связной: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("связной resolve-handle: {err}"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("JSON связного: {e}"))?;
+    let data = v.get("data").cloned().unwrap_or(v);
+    if data["ok"] == false {
+        return Err(
+            data["error"]
+                .as_str()
+                .unwrap_or("канал YouTube не найден")
+                .to_string(),
+        );
+    }
+    let id = data["id"].as_str().unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return Err("канал YouTube не найден".into());
+    }
+    let title = data["title"].as_str().unwrap_or("").to_string();
+    Ok((id, title))
+}
+
+#[derive(Deserialize)]
+pub struct BindYoutubeBody {
+    pub handle: Option<String>,
+    pub channel_id: Option<String>,
+}
+
+/// Bind Candidate YouTube identity (UC… or @handle) so Aiya can match comments.
+pub async fn bind_youtube_channel(
+    state: &Arc<AppState>,
+    citizen_id: &str,
+    body: &BindYoutubeBody,
+) -> Result<serde_json::Value, String> {
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM citizens WHERE id = $1")
+        .bind(citizen_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    match role.as_deref() {
+        Some("Candidate") | Some("Citizen") => {}
+        Some(_) => return Err("YouTube привязывается кандидату или гражданину".into()),
+        None => return Err("Гражданин не найден".into()),
+    }
+
+    let mut channel_id = body
+        .channel_id
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut handle = body.handle.as_deref().unwrap_or("").trim().to_string();
+    if channel_id.is_empty() && handle.is_empty() {
+        return Err("Укажите @handle или channel_id (UC…)".into());
+    }
+    if channel_id.is_empty() {
+        if handle.starts_with("UC") && handle.len() >= 24 {
+            channel_id = handle.clone();
+        } else {
+            let (id, title) = resolve_youtube_handle(&handle).await?;
+            channel_id = id;
+            if handle.is_empty() {
+                handle = title;
+            }
+        }
+    }
+    if handle.starts_with('@') {
+        handle = handle.trim_start_matches('@').to_string();
+    }
+
+    sqlx::query(
+        "UPDATE citizens SET youtube_channel_id = $1, youtube_handle = NULLIF($2, '') WHERE id = $3",
+    )
+    .bind(&channel_id)
+    .bind(&handle)
+    .bind(citizen_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "citizen_id": citizen_id,
+        "youtube_channel_id": channel_id,
+        "youtube_handle": handle,
+        "message": "YouTube привязан. Полезный комментарий или ответ Айе на канале Quazar_Aya — путь к гражданству.",
+    }))
+}
+
+pub async fn bind_youtube_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    ReqJson(body): ReqJson<BindYoutubeBody>,
+) -> Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)> {
+    let self_bind = auth.citizen_id.as_deref() == Some(id.as_str());
+    if !auth.is_admin() && !self_bind {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiResponse::error("Привязка YouTube — себе или Айе")),
+        ));
+    }
+    bind_youtube_channel(&state, &id, &body)
+        .await
+        .map(|v| Json(ApiResponse::success(v)))
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(ApiResponse::error(e))))
+}
+
+async fn match_candidate_for_comment(
+    state: &Arc<AppState>,
+    author_channel_id: &str,
+    text: &str,
+) -> Option<String> {
+    if let Some(id) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM citizens WHERE role = 'Candidate' AND youtube_channel_id = $1 LIMIT 1",
+    )
+    .bind(author_channel_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    {
+        return Some(id);
+    }
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, email FROM citizens WHERE role = 'Candidate'",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let low = text.to_lowercase();
+    for (id, email) in rows {
+        if low.contains(&id.to_lowercase()) {
+            return Some(id);
+        }
+        if let Some(em) = email {
+            let e = em.trim().to_lowercase();
+            if e.len() >= 6 && low.contains(&e) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Pull usefulness scan from svyaznoy, attach to candidates, grant citizenship.
+pub async fn process_youtube_usefulness(state: &Arc<AppState>) -> usize {
+    let out = match tokio::process::Command::new(svyaznoy_bin())
+        .arg("--cmd")
+        .arg("usefulness")
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return 0,
+    };
+    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    let data = v.get("data").cloned().unwrap_or(v);
+    let items = data["items"].as_array().cloned().unwrap_or_default();
+    let mut matched = Vec::new();
+    for item in items {
+        let comment_id = item["commentId"].as_str().unwrap_or("").trim();
+        let author = item["authorChannelId"].as_str().unwrap_or("").trim();
+        let text = item["text"].as_str().unwrap_or("");
+        if comment_id.is_empty() || author.is_empty() {
+            continue;
+        }
+        let useful = item["useful"].as_bool().unwrap_or(false);
+        let kind = item["kind"].as_str().unwrap_or("top");
+        let reply_to_aiya = item["replyToAiya"].as_bool().unwrap_or(false);
+        let citizen_id = match_candidate_for_comment(state, author, text).await;
+        if let Some(ref cid) = citizen_id {
+            if useful {
+                matched.push(cid.clone());
+            }
+        }
+        let published = item["publishedAt"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc));
+        let _ = sqlx::query(
+            "INSERT INTO youtube_usefulness_events \
+             (comment_id, author_channel_id, author_name, kind, video_id, text, useful, reason, \
+              reply_to_aiya, citizen_id, published_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+             ON CONFLICT (comment_id) DO UPDATE SET \
+               useful = EXCLUDED.useful, \
+               reason = EXCLUDED.reason, \
+               citizen_id = COALESCE(youtube_usefulness_events.citizen_id, EXCLUDED.citizen_id)",
+        )
+        .bind(comment_id)
+        .bind(author)
+        .bind(item["author"].as_str())
+        .bind(kind)
+        .bind(item["videoId"].as_str())
+        .bind(text)
+        .bind(useful)
+        .bind(item["reason"].as_str())
+        .bind(reply_to_aiya)
+        .bind(citizen_id.as_deref())
+        .bind(published)
+        .execute(&state.db)
+        .await;
+    }
+    matched.sort();
+    matched.dedup();
+    let mut granted = 0;
+    for id in matched {
+        if verify_usefulness(state, &id).await.is_ok() {
+            granted += 1;
+        }
+    }
+    granted
 }
 
 /// Aiya SEES usefulness via the Svod: every Candidate who earned quasi for a Svod

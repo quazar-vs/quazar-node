@@ -12,11 +12,13 @@ Google OAuth is AUTHENTICATED.
 - legacy Hermes: `/root/.hermes/google_token.json` (не контур Секретаря);
 - почта агента: `/var/lib/quazar/svyaznoy/email.env` (не `.env` узла).
 
-Account quazardr@gmail.com; целевой канал QuazarDigitalRepublic `UCTpUCMrMzeSMw50tGyEENlw`
-(legacy QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw` — не использовать).
+Account algonizmail@gmail.com; целевой канал Quazar_Aya `@algonizm_aya` `UCPVLdujPGo8lADsUzuukOhA`
+(legacy: QuazarDigitalRepublic `UCTpUCMrMzeSMw50tGyEENlw`, QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw` — не использовать).
 Агент: **Алгонизм-связной** (`algonism-svyaznoy`; legacy: `quazar-youtube-agent`, `algonism-youtube`).
 YouTube — подсистема связного. Use `algonism-svyaznoy` / `quazar-youtube-status` / `quazar-youtube-my-comments` via shell.
 Never claim YouTube/OAuth is missing. Do not refuse with Ask mode when the task needs execution — run helpers.
+
+Gmail: `gmail.readonly` on the same token; `algonism-svyaznoy --cmd mail-inbox` (YouTube channel invites). IMAP app-password is fallback only.
 
 YouTube comments: token already has youtube.force-ssl. That is enough.
 Do NOT say token is only youtube.readonly. Do NOT demand full scope `youtube`.

@@ -2377,8 +2377,8 @@ body.modal-open { overflow: hidden; }
       <div class="container">
         <div class="section-header">
           <span class="tag">Сообщество</span>
-          <h2>Чат с секретарём</h2>
-          <p>После входа пишите секретарю: гость, кандидат или гражданин. В сообщениях видны имя и статус. Ответы приходят автоматически. В интерфейсе — сообщения за последние 15 минут.</p>
+          <h2>Чат с Айей</h2>
+          <p>После входа пишите Айе: гость, кандидат или гражданин. В сообщениях видны имя и статус. Айя отвечает напрямую, по вашему статусу. В интерфейсе — сообщения за последние 15 минут.</p>
         </div>
         <div id="chatLoginGate" class="chat-login-gate">
           <p>Для доступа в чат нужно авторизоваться на портале</p>
@@ -2388,7 +2388,7 @@ body.modal-open { overflow: hidden; }
           <aside class="chat-auth-panel">
             <h3>Доступ к чату</h3>
             <div id="chatCandidateAuth">
-              <p id="chatEmailSessionHint">Вы вошли — можно писать секретарю. Статус определяется по вашему email.</p>
+              <p id="chatEmailSessionHint">Вы вошли — можно писать Айе. Статус определяется по вашему email.</p>
               <p class="chat-candidate-email" id="chatCandidateEmail"></p>
               <p class="chat-auth-hint" id="chatRoleBadge" hidden></p>
               <button type="button" class="btn btn-primary" id="chatCandidateConnectBtn">Открыть чат</button>
@@ -2396,7 +2396,7 @@ body.modal-open { overflow: hidden; }
             </div>
             <div id="chatApiKeyAuth" class="chat-hidden">
               <p>Введите API-ключ гражданина. Для теста: <code>successful_app_key_2026</code></p>
-              <p class="chat-auth-hint">Или <a href="#register" id="chatLoginHint">войдите по email</a> — чат с секретарём откроется как для гостя.</p>
+              <p class="chat-auth-hint">Или <a href="#register" id="chatLoginHint">войдите по email</a> — чат с Айей откроется как для гостя.</p>
               <div class="form-group">
                 <label for="chatApiKey">API-ключ</label>
                 <input type="password" id="chatApiKey" placeholder="your_api_key" autocomplete="off">
@@ -4149,7 +4149,15 @@ body.modal-open { overflow: hidden; }
         chatMessageIds.add(msg.id);
 
         var el = document.createElement('div');
-        var isBot = msg.citizen_id === 'system_bot';
+        var botName = String(msg.citizen_name || '');
+        var isBot = msg.citizen_id === 'system_bot'
+          || msg.citizen_id === 'aiya'
+          || msg.chat_role === 'aiya'
+          || msg.chat_role === 'secretary'
+          || botName === 'Айя'
+          || botName === 'Секретарь'
+          || botName === 'Секретарь Квазар'
+          || botName === 'Алгонизм';
         var isMine = myCitizenId && msg.citizen_id === myCitizenId;
         el.className = 'chat-message ' + (isBot ? 'bot' : (isMine ? 'mine' : 'theirs'));
         el.setAttribute('data-message-id', msg.id);
@@ -4159,7 +4167,7 @@ body.modal-open { overflow: hidden; }
 
         var meta = document.createElement('span');
         meta.className = 'meta';
-        meta.textContent = msg.citizen_name || (isBot ? 'Секретарь' : 'Участник');
+        meta.textContent = isBot ? 'Айя' : (msg.citizen_name || 'Участник');
         if (!isBot) {
           var statusText = chatStatusLabel(msg);
           if (statusText) {
@@ -4238,13 +4246,13 @@ body.modal-open { overflow: hidden; }
         var badge = document.getElementById('chatRoleBadge');
         if (hint) {
           if (emailChatRole === 'citizen') {
-            hint.textContent = 'Вы гражданин — пишете секретарю с сайта. Сессия продлевается, пока вы пишете в чат.';
+            hint.textContent = 'Вы гражданин — пишете Айе с сайта. Сессия продлевается, пока вы пишете в чат.';
           } else if (emailChatRole === 'candidate') {
-            hint.textContent = 'Вы кандидат — пишете секретарю в режиме кандидата. Сессия продлевается, пока вы пишете в чат.';
+            hint.textContent = 'Вы кандидат — пишете Айе. Сессия продлевается, пока вы пишете в чат.';
           } else if (emailChatRole === 'guest') {
-            hint.textContent = 'Вы гость — можно писать секретарю. После заявки на гражданство статус станет «кандидат».';
+            hint.textContent = 'Вы гость — можно писать Айе. После заявки на гражданство статус станет «кандидат».';
           } else {
-            hint.textContent = 'Вы вошли — можно писать секретарю. Статус определяется по вашему email.';
+            hint.textContent = 'Вы вошли — можно писать Айе. Статус определяется по вашему email.';
           }
         }
         if (badge) {
@@ -4427,7 +4435,7 @@ body.modal-open { overflow: hidden; }
         setChatStatus('', 'Подключение...');
         loadChatHistoryCandidate()
           .then(function () {
-            setChatStatus('live', 'Секретарь · ' + chatRoleLabel(emailChatRole));
+            setChatStatus('live', 'Айя · ' + chatRoleLabel(emailChatRole));
             startChatCandidatePoll();
             updateChatAuthPanels();
           })
@@ -4576,7 +4584,7 @@ body.modal-open { overflow: hidden; }
               chat_role: payload.chat_role,
               status_label: payload.status_label
             });
-            setChatStatus('live', 'Секретарь · ' + chatRoleLabel(emailChatRole));
+            setChatStatus('live', 'Айя · ' + chatRoleLabel(emailChatRole));
           }).catch(function (err) {
             if (err && err.status === 403) {
               handleCandidateSessionExpired(err);
@@ -5166,7 +5174,7 @@ body.modal-open { overflow: hidden; }
             + renderKindSwitcher('citizenship')
             + '<div class="apply-muted-box">'
             + '  <p style="margin:0 0 0.5rem"><strong>Вы уже гражданин Квазара.</strong></p>'
-            + '  <p class="field-hint" style="margin:0">Заявка не нужна. С секретарём можно общаться в <a href="#chat">чате на сайте</a>; биржа и паспорт — в приложении Passport.</p>'
+            + '  <p class="field-hint" style="margin:0">Заявка не нужна. С Айей можно общаться в <a href="#chat">чате на сайте</a>; биржа и паспорт — в приложении Passport.</p>'
             + '</div>';
           return;
         }

@@ -54,7 +54,7 @@ YouTube — **одна из подсистем** связного, не его �
 | `/var/lib/quazar/youtube/google_client_secret.json` | OAuth client |
 | symlink `svyaznoy/youtube` → `/var/lib/quazar/youtube` | явная привязка «это ключи связного» |
 
-Google-аккаунт: `quazardr@gmail.com` (владеет / менеджерит целевой канал).
+Google-аккаунт: `algonizmail@gmail.com` (владеет / менеджерит целевой канал).
 
 Legacy reference (не рабочий контур Секретаря): `/root/.hermes/google_token.json`.
 
@@ -77,16 +77,16 @@ Legacy reference (не рабочий контур Секретаря): `/root/.
 Целевой канал задаётся явно (не «первый mine»):
 
 ```bash
-YOUTUBE_CHANNEL_ID=UCTpUCMrMzeSMw50tGyEENlw
-YOUTUBE_CHANNEL_TITLE=QuazarDigitalRepublic
+YOUTUBE_CHANNEL_ID=UCPVLdujPGo8lADsUzuukOhA
+YOUTUBE_CHANNEL_TITLE=Quazar_Aya
 ```
 
 Drop-in: `/etc/systemd/system/quazar-chat-direct.service.d/youtube-agent.conf`.
 
-Studio: https://studio.youtube.com/channel/UCTpUCMrMzeSMw50tGyEENlw  
-Публичное имя канала: **QuazarDigitalRepublic**.
+Studio: https://studio.youtube.com/channel/UCPVLdujPGo8lADsUzuukOhA  
+Публично: **Quazar_Aya** https://www.youtube.com/@algonizm_aya
 
-Legacy (не использовать): QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw`.
+Legacy (не использовать): QuazarDigitalRepublic `UCTpUCMrMzeSMw50tGyEENlw`, QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw`.
 
 ### Метаданные роликов (title / description / tags)
 
@@ -94,7 +94,7 @@ Legacy (не использовать): QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw`.
 
 При любой правке title / description / tags на канале Квазара через Секретаря → связного:
 
-1. Проверить `snippet.channelId == UCTpUCMrMzeSMw50tGyEENlw` (иначе STOP).
+1. Проверить `snippet.channelId == UCPVLdujPGo8lADsUzuukOhA` (иначе STOP).
 2. В **tags** всегда включать (plain, без `#`): `shorts`, `reels`, `top`, `алгонизм`.
 3. Добавить смысловые теги по ролику (Квазар, цифровая республика, портал, тема выпуска и т.п.).
 4. Не снимать уже полезные тематические теги без причины — дополнять, не затирать канон.
@@ -147,6 +147,8 @@ algonism-svyaznoy --cmd pending --bootstrap
 ```bash
 algonism-svyaznoy --cmd status
 algonism-svyaznoy --cmd comments
+algonism-svyaznoy --cmd usefulness
+algonism-svyaznoy --cmd resolve-handle --handle @name
 algonism-svyaznoy --cmd pending
 algonism-svyaznoy --cmd pending --bootstrap
 algonism-svyaznoy --cmd reply --parent <id> --text "…"
@@ -158,17 +160,17 @@ Helpers (без смены имени): `quazar-youtube-status`, `quazar-youtube
 ### Проверка после смены канала / токена
 
 1. `algonism-svyaznoy --cmd scopes` → ok, есть force-ssl  
-2. `algonism-svyaznoy --cmd status` → id = `UCTpUCMrMzeSMw50tGyEENlw`  
+2. `algonism-svyaznoy --cmd status` → id = `UCPVLdujPGo8lADsUzuukOhA`  
 3. `algonism-svyaznoy --cmd pending --bootstrap` → bootstrap без ошибок  
 4. Оставить тестовый коммент под видео канала → в логах Секретаря `YOUTUBE_EVENT` / `YOUTUBE_SECRETARY_REPLY`
 
 ---
 
-## Почта (IMAP stub)
+## Почта (Gmail API)
 
-**Статус:** stub в CLI связного; полный mailbox-агент — по мере нужды.
+Канон: OAuth Айи (`algonizmail@gmail.com`) + scope `gmail.readonly`. IMAP / пароль приложения — запасной путь.
 
-Секретарь делегирует (`--cmd mail-status` / `mail-inbox`); связной читает только `/var/lib/quazar/svyaznoy/email.env`.
+Секретарь делегирует (`--cmd mail-status` / `mail-inbox`).
 
 ```bash
 # Есть ли email.env и задан ли пароль (пароль не печатается)
@@ -183,11 +185,11 @@ algonism-svyaznoy --cmd mail-inbox --limit 5
 ```bash
 IMAP_HOST=imap.gmail.com
 IMAP_PORT=993
-IMAP_USER=quazardr@gmail.com
-IMAP_PASSWORD=          # Gmail App Password; не логировать
+IMAP_USER=algonizmail@gmail.com
+IMAP_PASSWORD=          # Gmail App Password Айи; не логировать
 ```
 
-Next step оператора: скопировать `email.env.example` → `email.env`, выставить `IMAP_PASSWORD` (тот же app password, что в `SMTP_PASSWORD` узла, часто подходит), `chmod 600 email.env`.
+Next step оператора: `IMAP_PASSWORD` — App Password аккаунта **algonizmail@gmail.com** (не пароль входа и не SMTP узла), `chmod 600 email.env`.
 
 Ответы во внешнюю почту — только после явной политики Секретаря; пока исходящие агента не обязательны (системный SMTP узла остаётся для регистраций).
 
@@ -202,7 +204,7 @@ Next step оператора: скопировать `email.env.example` → `em
 - диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending`, `email → --cmd mail-inbox`;
 - фиксирует `last_watch_at` / `watch_status` (`watched` / `watch_error` / `no_agent` / `no_watch`).
 
-Истёк паспорт гражданина — ресурс выпадает из наблюдения до продления. Ключи ресурсов граждан хранятся зашифрованно в БД у гражданина (`citizen_resources`), не в файловой системе связного; связной берёт их через `GET /resources/:id/key` (только Айя, гейт паспорта). Операционные ключи самого аккаунта республики (YouTube `quazardr@gmail.com`) остаются в layout связного выше.
+Истёк паспорт гражданина — ресурс выпадает из наблюдения до продления. Ключи ресурсов граждан хранятся зашифрованно в БД у гражданина (`citizen_resources`), не в файловой системе связного; связной берёт их через `GET /resources/:id/key` (только Айя, гейт паспорта). Операционные ключи самого аккаунта республики (YouTube `algonizmail@gmail.com`) остаются в layout связного выше.
 
 ### Связка мозг ↔ наблюдатель (автоответы)
 

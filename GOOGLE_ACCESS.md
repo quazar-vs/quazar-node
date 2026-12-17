@@ -19,8 +19,9 @@
 | `/opt/quazar/.env` `SMTP_*` | **quazar-node** | системные исходящие сайта (не промпт Секретаря) |
 | `/root/.hermes/google_token.json` | legacy Hermes | не рабочий контур Секретаря |
 
-- Account: `quazardr@gmail.com`
-- YouTube channel: QuazarDigitalRepublic `UCTpUCMrMzeSMw50tGyEENlw` (legacy QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw` — не использовать)
+- Account: `algonizmail@gmail.com`
+- YouTube channel: Quazar_Aya `@algonizm_aya` `UCPVLdujPGo8lADsUzuukOhA` (legacy QuazarDigitalRepublic / QuazarVS — не использовать)
+- Gmail: тот же OAuth + `gmail.readonly` (`algonism-svyaznoy --cmd mail-inbox`); IMAP — запасной путь
 - Agent: **Алгонизм-связной** — binary `quazar-youtube-agent` (aliases: `algonism-svyaznoy`, legacy `algonism-youtube`)
 - Docs: `docs/algonism-svyaznoy.md`
 - Commands (host):

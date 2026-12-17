@@ -43,7 +43,8 @@
 | `RX_SVYAZNOY_DELEGATE` | Вопрос / поручение про **внешний** сервис (YouTube, почта, будущие API) | Только через **Алгонизм-связного** (`algonism-svyaznoy`); Секретарь не зовёт внешние API и не держит внешние токены |
 | `RX_YOUTUBE_DELEGATE` | Вопрос про канал / ютуб / комменты / лайки | Подвид `RX_SVYAZNOY_DELEGATE`: CLI связного (YouTube-подсистема); ответ в чат без выдуманных цифр |
 | `RX_YOUTUBE_EVENT_REACT` | Новое событие канала (`pending`: коммент / ответ на коммент) | Секретарь забирает у связного → пишет ответ → связной публикует `--cmd reply` (без автономного auto-reply; без Google API у Секретаря) |
-| `RX_YOUTUBE_META_TAGS` | Правка title / description / tags ролика канала Квазара | Через связного (`videos.update`); **всегда** теги `shorts`, `reels`, `top`, `алгонизм` + смысловые по ролику; только `channelId=UCTpUCMrMzeSMw50tGyEENlw` |
+| `RX_YOUTUBE_USEFULNESS` | Кандидат прислал @handle / UC… **или** на канале Айи есть комментарий / ответ Айе | Связной `--cmd usefulness` / `resolve-handle`; привязка `POST /citizen/:id/youtube-bind`; полезная реплика (>50 знаков или ответ Айе ≥30) → Айя дарует гражданство (ст. 18–19) |
+| `RX_YOUTUBE_META_TAGS` | Правка title / description / tags ролика канала Квазара | Через связного (`videos.update`); **всегда** теги `shorts`, `reels`, `top`, `алгонизм` + смысловые по ролику; только `channelId=UCPVLdujPGo8lADsUzuukOhA` |
 | `RX_MAIL_DELEGATE` | Вопрос про почту / inbox / непрочитанное | Делегация связному (`--cmd mail-status` / `mail-inbox`); секреты только в `/var/lib/quazar/svyaznoy/email.env` |
 
 ---

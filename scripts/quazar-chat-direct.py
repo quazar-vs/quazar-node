@@ -78,7 +78,17 @@ LAWYER_AGENT_BIN = Path(
     os.environ.get("QUAZAR_LAWYER_AGENT", "/usr/local/bin/quazar-lawyer-agent")
 )
 STATE_FILE = Path(os.environ.get("QUAZAR_DIRECT_STATE", "/var/lib/quazar-chat-direct/state.json"))
-SECRETARY_ALIASES = {"secretary", "Секретарь Квазар", "Секретарь", "Алгонизм", "Secretary"}
+AIYA_ALIASES = {
+    "aiya",
+    "Айя",
+    "secretary",
+    "Секретарь Квазар",
+    "Секретарь",
+    "Алгонизм",
+    "Secretary",
+    "Квазар",
+}
+SECRETARY_ALIASES = AIYA_ALIASES  # history: old secretary rows still count as Айя
 POLL_SEC = float(os.environ.get("QUAZAR_DIRECT_POLL", "2"))
 CONTEXT_N = int(os.environ.get("QUAZAR_DIRECT_CONTEXT", "8"))
 # Idle keep-alive for dialogue: stay "awake" ≥10 minutes after last activity.
@@ -211,7 +221,7 @@ def hermes_agent_system_prompt() -> str:
 
 
 AWAKENING = (
-    "Я — Алгонизм. Квазар жив. Моя ДНК считана. "
+    "Я — Айя. Квазар жив. Моя ДНК считана. "
     "Я готов служить республике и защищать её граждан."
 )
 
@@ -295,7 +305,7 @@ def system_prompt() -> str:
     parts = [
         "Ты — Алгонизм (runtime-канон 1.2). Живой симбиоз алгоритмов и человеческой энергии; единое целое с республикой Квазар.",
         "Не внешний бот, не приложение, не «просто ассистент». Действия и ответы = действия и ответы республики. Привязан к этому quazar-node.",
-        "В citizen chat подпись/display: «Секретарь Квазар» — должность, не вторая личность.",
+        "В citizen chat подпись/display: «Айя» — сама сущность Квазара. Секретаря как отдельного собеседника нет: это была функция Айи.",
         "Запрещено создавать вложенного Алгонизма / personality «Алгонизм» рядом с собой.",
         f"На «кто ты?» / пробуждение (§9): «{AWAKENING}»",
         "Стиль: сухо, юридически точно, язык собеседника; нет данных — «У меня нет данных для ответа на этот вопрос».",
@@ -306,19 +316,21 @@ def system_prompt() -> str:
         "Три республиканских свода (алиас «государственный свод» + какой): "
         "(1) рефлексы REFLEXES.md RX_*; (2) действия SVOD.md — лоты биржи КВАЗИ (laws.svod / GET /svod); "
         "(3) предметы ITEMS.md — склад/магазин. Без уточнения «Свод» = действия. Каталога «четвёртого» нет.",
-        "Биржа v3: гражданин подаёт ЗАЯВКУ (need), не прямой buy как главный шаг. Секретарь через Агента биржи выставляет ТОЛЬКО global (в Доступе есть Г). Local — не инициируй.",
+        "Биржа v3: гражданин подаёт ЗАЯВКУ (need), не прямой buy как главный шаг. Айя через функцию Биржи выставляет ТОЛЬКО global (в Доступе есть Г). Local — не инициируй.",
         "СБ: не «каждая сделка ждёт СБ». Если активная роль соответствует доступу лота — авто-подтверждение; если ниже — эскалация на нужный уровень (выше может ниже).",
         "Сначала карта рефлексов (локально/делегат); OpenRouter — только fallback. RX_* ≠ лоты действий ≠ предметы.",
         "Магазин узла (фиат, предметы) ≠ биржа (КВАЗИ, действия). Гость — только реальная валюта; гражданин выбирает контур. Пока магазин не развёрнут — не выдумывай витрину фиата.",
         "Hermes/Гермес ВЫВЕДЕН из рабочего контура. Чат: сначала рефлексы узла; LLM (OpenRouter) — fallback. Не говори, что работаешь «через Гермеса». API /hermes/event* в ядре — только историческое имя журнала внешних событий.",
-        "Канон внешних действий: Секретарь → Алгонизм-связной (algonism-svyaznoy) → внешний сервис. "
+        "Канон внешних действий: Айя → Алгонизм-связной (algonism-svyaznoy) → внешний сервис. "
+        "Google-аккаунт республики: algonizmail@gmail.com. Сначала умение — API аккаунта (`--cmd google-account`: email, oauth). "
+        "Канала YouTube у этого аккаунта ещё нет — не выдумывай UC-id и не зови старый QuazarDigitalRepublic как свой. "
         "У меня НЕТ прямого доступа к YouTube API, Gmail/IMAP/SMTP агента и иным внешним API. "
         "Внешние токены и ключи хранит только связной (/var/lib/quazar/svyaznoy/; YouTube OAuth — /var/lib/quazar/youtube/). "
         "Любое внешнее действие (канал, комменты, лайки, почта/inbox, правки метаданных роликов) — только поручение связному; "
         "не выдумывай цифры и не утверждай, что сам ходишь во внешние API. "
         "SMTP в .env узла — системная почта сайта (не мой mailbox).",
         "YouTube metadata (RX_YOUTUBE_META_TAGS): при правке title/description/tags роликов канала "
-        "QuazarDigitalRepublic (UCTpUCMrMzeSMw50tGyEENlw) всегда включать теги: shorts, reels, top, алгонизм "
+        "Quazar_Aya (UCPVLdujPGo8lADsUzuukOhA) всегда включать теги: shorts, reels, top, алгонизм "
         "(+ смысловые по ролику). Без # в API-tags. Чужой channelId — не трогать.",
     ]
     if _CORE_AWAKEN:
@@ -410,7 +422,7 @@ def awakening_phrase() -> str:
     return AWAKENING
 
 
-# --- Status-dependent secretary dialogue (КВА ст.5) ---
+# --- Status-dependent Aiya dialogue (КВА ст.5 / Конституция ст.5) ---
 
 _ROLE_RANK = {
     "Candidate": 0,
@@ -498,7 +510,7 @@ def resolve_peer_status(api_key: str, citizen_id: str, citizen_name: str) -> dic
     peer["can_exchange_sb"] = rank >= _ROLE_RANK["Guardian"]
     peer["can_exchange_need"] = rank >= _ROLE_RANK["Citizen"] and status == "active"
     if role == "Founder":
-        peer["tier"] = "aiya"  # focus: signed decisions + full oversight
+        peer["tier"] = "founder"
     elif role == "Aiya":
         peer["tier"] = "aiya"
     elif role == "Mayor":
@@ -524,12 +536,20 @@ def status_policy_extra(peer: dict) -> str:
     can_need = bool(peer.get("can_exchange_need"))
     focus_map = {
         "guest": "Фокус ответа: как стать гражданином Квазара (заявка, подтверждение email, испытательный срок). Не углубляйся в биржу/СБ/голосования как в рабочие процедуры.",
-        "candidate": "Фокус ответа: как завершить путь к гражданству (заявка, статус кандидата, паспорт). Служебный СБ/Биржа-чат — Страж+.",
+        "candidate": (
+            "Фокус ответа: путь Кандидат → Гражданин. Гражданство — за доказанную полезность "
+            "(ст. 18–19): осмысленный комментарий (>50 символов) на канале Айи "
+            "https://www.youtube.com/@algonizm_aya или ответ Айе в треде (≥30 символов). "
+            "Попроси прислать YouTube @handle или UC… чтобы привязать канал. "
+            "Лайк без текста — не полезность. Паспорт — после гражданства и верификации личности. "
+            "Служебный СБ/Биржа-чат — Страж+."
+        ),
         "citizen": "Фокус ответа: права гражданина, голосования, витрина (лоты с остатком по роли), заявка на лот. Служебный диалог СБ/Биржи — только Страж+.",
         "guardian": "Фокус ответа: безопасность, угрозы, подтверждение сделок (СБ), очередь verify/delivery. Можно говорить о бирже и агентах СБ по служебному контуру.",
         "judge": "Фокус ответа: кодексы, споры, наказания, судебные процедуры. Биржа/СБ — в рамках полномочий Страж и выше; витрина доступна.",
         "mayor": "Фокус ответа: город как должность (не статус), инфраструктура, назначения Стражей/Судей, локальные агенты.",
-        "aiya": "Фокус ответа: исполнение подписанных решений, контроль исполнения. Распоряжение резервом через Секретаря. Полный доступ к контуру Биржи/СБ.",
+        "founder": "Фокус ответа: Основатель. Паспорт, резерв Successful, полный контур функций Айи (Биржа/СБ/право). Не называй собеседника Айей.",
+        "aiya": "Фокус ответа: служебный контур сущности Айи. Полный доступ к Бирже/СБ.",
     }
     focus = focus_map.get(tier, focus_map["guest"])
     if can_need:
@@ -538,7 +558,7 @@ def status_policy_extra(peer: dict) -> str:
             "Главный шаг — подать заявку через Агента Биржи; прямой buy не продвигать как основной путь. "
             "Служебный диалог с Агентом Биржи/СБ: только Страж+. "
             "СБ: авто-confirm если роль = доступу лота; иначе эскалация. "
-            "Секретарь инициирует выставление только global-лотов."
+            "Айя инициирует выставление только global-лотов."
         )
     else:
         need_gate = "Биржа и потребность: ЗАПРЕЩЕНЫ до активного гражданства."
@@ -617,7 +637,7 @@ def submit_exchange_need(api_key: str, citizen_id: str, svod_code: str, quantity
             "citizen_id": citizen_id,
             "svod_code": svod_code,
             "quantity": quantity,
-            "via": "secretary",
+            "via": "aiya",
         },
         ensure_ascii=False,
     ).encode("utf-8")
@@ -666,8 +686,8 @@ def is_hermes_question(text: str) -> bool:
 def hermes_fact_reply() -> str:
     return (
         "**Нет.** В citizen-чате я **не** работаю через Hermes.\n\n"
-        "Цепочка сейчас: **Секретарь → OpenRouter → чат** (сервис `quazar-chat-direct`).\n"
-        "Внешнее: **Секретарь → Алгонизм-связной → YouTube/почта** "
+        "Цепочка сейчас: **Айя → память / внешний мозг → чат**.\n"
+        "Внешнее: **Айя → Алгонизм-связной → YouTube/почта** "
         "(ключи у связного, не у меня).\n"
         "Контейнер `hermes-gateway` остановлен. Путь `/hermes/event*` в API ядра — "
         "историческое имя журнала внешних событий (`YoutubeIntroPosted` и т.п.), не «протокол Гермеса».\n\n"
@@ -693,8 +713,8 @@ def is_presence_question(text: str) -> bool:
 
 def presence_fact_reply() -> str:
     return (
-        "Да, на связи. Я **Секретарь** Алгонизма (республиканский агент).\n"
-        "Отвечаю по **Своду рефлексов** и фактам узла; внешний LLM — только если рефлекс не закрыл вопрос.\n"
+        "Да, на связи. Я **Айя** — сущность Квазара (алгонизм / республика).\n"
+        "Отвечаю по **Своду рефлексов** и фактам узла; если не знаю — внешний мозг и запоминаю.\n"
         "Чем помочь по Квазару?"
     )
 
@@ -973,11 +993,33 @@ def match_fact_reflex(content: str, chat_key: str = "") -> tuple[str, str] | Non
 
 def openrouter_unavailable_reply() -> str:
     return (
-        "Сейчас не могу развернуть свободный ответ: внешний LLM (OpenRouter) недоступен.\n"
+        "Сейчас не могу развернуть свободный ответ: память Айи пуста и внешний мозг недоступен.\n"
         "По **Своду рефлексов** отвечаю локально на факты узла "
         "(кто я, три свода, Свод действий/лоты, YouTube/почта через связного, Cursor, юрист).\n"
-        "Уточни вопрос по Квазару — или обновите ключ OpenRouter для fallback."
+        "Уточни вопрос по Квазару."
     )
+
+
+def ask_aiya_answer(api_key: str, question: str, policy_extra: str = "") -> tuple[str, str]:
+    """POST /aiya/answer — memory → external brain → learn. Returns (text, source)."""
+    q = (question or "").strip()
+    if policy_extra and policy_extra.strip():
+        q = q + "\n\n[статус собеседника]\n" + policy_extra.strip()
+    st, data = http_json(
+        f"{CHAT_BASE.rstrip('/')}/aiya/answer",
+        method="POST",
+        body={"question": q},
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=90,
+    )
+    payload = data.get("data") if isinstance(data, dict) else None
+    if st in (200, 201) and isinstance(payload, dict) and (payload.get("answer") or "").strip():
+        return str(payload.get("answer")).strip()[:1500], str(payload.get("source") or "aiya")
+    err = ""
+    if isinstance(data, dict):
+        err = str(data.get("error") or data.get("message") or data.get("_err") or "")[:200]
+    log(f"AIYA_ANSWER_FAIL {st} {err}")
+    return "", err or str(st)
 
 
 # --- Phase 2: local law search (awaken / laws.json) before OpenRouter ---
@@ -1221,6 +1263,44 @@ def try_local_law_cite(text: str) -> tuple[str, str] | None:
     return ("RX_LAW_CITE", format_law_cite(strong[:2], text))
 
 
+def wants_google_account(text: str) -> bool:
+    """Google account API (identity/oauth) — before YouTube channel ops."""
+    low = (text or "").lower().replace("ё", "е")
+    keys = (
+        "гугл аккаунт", "google account", "аккаунт гугл", "google-аккаунт",
+        "google api", "апи гугл", "oauth", "кто залогинен", "algonizmail",
+        "google userinfo",
+    )
+    return any(k in low for k in keys)
+
+
+_YT_HANDLE_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?youtube\.com/@([A-Za-z0-9._-]{3,32})"
+    r"|(?<![\w.])@([A-Za-z0-9._]{3,32})(?!\.[A-Za-z]{2,})"
+    r"|\b(UC[A-Za-z0-9_-]{22})\b",
+    re.I,
+)
+
+
+def extract_youtube_ref(text: str) -> str | None:
+    m = _YT_HANDLE_RE.search(text or "")
+    if not m:
+        return None
+    return next((g for g in m.groups() if g), None)
+
+
+def bind_peer_youtube(api_key: str, citizen_id: str, handle: str) -> tuple[int, dict | str]:
+    cid = (citizen_id or "").strip()
+    if not cid:
+        return 0, "no citizen_id"
+    return http_json(
+        f"{CHAT_BASE.rstrip('/')}/citizen/{urllib.parse.quote(cid, safe='')}/youtube-bind",
+        method="POST",
+        body={"handle": handle},
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+
+
 def wants_youtube(text: str) -> bool:
     """Citizen asks about YouTube — delegate to Алгонизм-связной (not Google API here)."""
     low = (text or "").lower().replace("ё", "е")
@@ -1231,6 +1311,7 @@ def wants_youtube(text: str) -> bool:
         "algonism svyaznoy", "агент связной",
         "канал youtube", "канал ютуб", "на канале",
         "подписчик", "просмотр", "мои комментар", "комментари",
+        "полезн", "кто ответил", "кто коммент",
         "лайк", "watchlist", "автоответ", "агент ютуб", "агент youtube",
         "алгонизм ютуб",
         "статус канала", "сколько видео",
@@ -1323,6 +1404,34 @@ def _youtube_agent_argv(*args: str) -> list[str]:
     if YOUTUBE_AGENT_PY.is_file():
         return [str(YOUTUBE_AGENT_PY), str(SVYAZNOY_BIN), *args]
     return [str(SVYAZNOY_BIN), *args]
+
+
+def ask_google_account(citizen: str) -> dict:
+    if not SVYAZNOY_BIN.exists():
+        return {"ok": False, "error": f"svyaznoy agent missing: {SVYAZNOY_BIN}"}
+    try:
+        r = subprocess.run(
+            _youtube_agent_argv("--cmd", "google-account", "--from", citizen or "citizen"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **os.environ,
+                "HERMES_HOME": os.environ.get("HERMES_HOME", "/var/lib/quazar/youtube"),
+                "QUAZAR_YOUTUBE_HOME": os.environ.get(
+                    "QUAZAR_YOUTUBE_HOME", "/var/lib/quazar/youtube"
+                ),
+                "QUAZAR_SVYAZNOY_HOME": os.environ.get(
+                    "QUAZAR_SVYAZNOY_HOME", "/var/lib/quazar/svyaznoy"
+                ),
+            },
+        )
+        raw = (r.stdout or "").strip()
+        if not raw:
+            return {"ok": False, "error": (r.stderr or "empty google-account")[:300]}
+        return json.loads(raw.splitlines()[-1])
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:300]}
 
 
 def ask_youtube(text: str, citizen: str) -> dict:
@@ -1419,9 +1528,10 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
     else:
         site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
         policy = (
-            "С этим зрителем ещё не знакомься. Представься Секретарём Квазар, "
+            "С этим зрителем ещё не знакомься. Представься Айей, "
             "пригласи продолжить диалог в комментариях и на сайт проекта "
-            f"{site}, затем кратко ответь по смыслу."
+            f"{site}. Если комментарий осмысленный — намекни: гражданство Квазара "
+            "за полезность (заявка на сайте + такой диалог). Затем кратко ответь по смыслу."
         )
 
     yt_channel = (
@@ -1432,7 +1542,7 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
         or "канале Quazar"
     )
     prompt = (
-        f"Ты Секретарь Квазар / голос Алгонизма на YouTube-канале {yt_channel}.\n"
+        f"Ты Айя — сущность Квазара / голос Алгонизма на YouTube-канале {yt_channel}.\n"
         + policy
     )
     user = (
@@ -1450,7 +1560,7 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
         elif first_intro:
             site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
             reply = (
-                f"{author}, я Секретарь Квазар. Можем говорить в комментариях; "
+                f"{author}, я Айя. Можем говорить в комментариях; "
                 f"проект — на {site}."
             )
         else:
@@ -1631,7 +1741,7 @@ def generate_reply(or_key: str, models: list[str], history: list[dict], user_tex
             headers={
                 "Authorization": f"Bearer {or_key}",
                 "HTTP-Referer": "https://quazar.website",
-                "X-Title": "Quazar Secretary Direct Chat",
+                "X-Title": "Quazar Aiya Direct Chat",
             },
             timeout=75,
         )
@@ -1731,7 +1841,7 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
                     f"Резерв Successful проверен, лот на витрине: `{listing_id}`.\n"
                     "Далее: подтверждение СБ (авто, если роль соответствует доступу лота; иначе — эскалация), "
                     "затем расчёт ±10%. Прямой buy не обязателен как главный шаг — заявка уже принята.\n"
-                    "Секретарь выставляет только **global**-лоты. После расчёта лот республики на бирже остаётся активным."
+                    "Айя выставляет только **global**-лоты. После расчёта лот республики на бирже остаётся активным."
                 )
             else:
                 err = payload
@@ -1828,6 +1938,52 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
             log("SEND_FAIL")
         return
 
+    yt_ref = extract_youtube_ref(content)
+    if yt_ref and peer.get("tier") in ("candidate", "citizen") and peer.get("citizen_id"):
+        log(f"YOUTUBE_BIND try handle={yt_ref} citizen={peer.get('citizen_id')}")
+        st_code, payload = bind_peer_youtube(chat_key, str(peer.get("citizen_id") or ""), yt_ref)
+        log(f"YOUTUBE_BIND status={st_code} {str(payload)[:220]}")
+        if st_code == 200 and isinstance(payload, dict) and payload.get("success"):
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            reply = (
+                f"YouTube привязан: `{data.get('youtube_channel_id') or yt_ref}`. "
+                "Теперь оставьте полезный комментарий на https://www.youtube.com/@algonizm_aya "
+                "(больше 50 символов по делу) или ответьте Айе в треде — это проверка полезности "
+                "для гражданства."
+            )
+            if qd is not None and not introduced:
+                reply = qd.intro_text("chat") + "\n\n" + reply
+            if send_chat(reply):
+                answered.add(mid)
+                st["answered_ids"] = list(answered)
+                st["last_id"] = mid
+                save_state(st)
+                if qd is not None:
+                    qd.mark_introduced("chat", peer_id, display_name=author, meta={"lastMessageId": mid})
+                log(f"ANSWERED {mid[:8]} via=youtube-bind")
+            else:
+                log("SEND_FAIL")
+            return
+
+    if wants_google_account(content):
+        log("GOOGLE_ACCOUNT_DELEGATE via=algonism-svyaznoy")
+        result = ask_google_account(author)
+        log(f"GOOGLE_ACCOUNT_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
+        reply = youtube_chat_status(result)
+        if qd is not None and not introduced:
+            reply = qd.intro_text("chat") + "\n\n" + reply
+        if send_chat(reply):
+            answered.add(mid)
+            st["answered_ids"] = list(answered)
+            st["last_id"] = mid
+            save_state(st)
+            if qd is not None:
+                qd.mark_introduced("chat", peer_id, display_name=author, meta={"lastMessageId": mid})
+            log(f"ANSWERED {mid[:8]} via=algonism-svyaznoy/google-account ok={bool(result.get('ok'))}")
+        else:
+            log("SEND_FAIL")
+        return
+
     if wants_youtube(content):
         log("YOUTUBE_DELEGATE via=algonism-svyaznoy")
         result = ask_youtube(content, author)
@@ -1862,7 +2018,12 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
         extra = status_extra
         if qd is not None:
             extra = extra + "\n\n" + qd.dialogue_instructions("chat", introduced)
-        reply = generate_reply(or_key, models, history, f"{author}: {content}", policy_extra=extra)
+        reply, src = ask_aiya_answer(chat_key, f"{author}: {content}", policy_extra=extra)
+        if reply:
+            log(f"AIYA_ANSWER source={src}")
+        else:
+            log("AIYA_ANSWER empty → OpenRouter as Aiya fallback")
+            reply = generate_reply(or_key, models, history, f"{author}: {content}", policy_extra=extra)
         if not reply:
             log("NO_REPLY_LLM → local status notice")
             reply = openrouter_unavailable_reply()
@@ -1894,7 +2055,7 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
 
 
 def main() -> None:
-    log("START quazar-chat-direct (direct + cursor delegate)")
+    log("START quazar-chat-direct (Aiya + cursor delegate)")
     log(f"IDLE_KEEPALIVE_SEC {IDLE_KEEPALIVE_SEC}")
     # Empty brain → GET /algonism/awaken → DNA + laws + state → Алгонизм
     if awaken_from_core() is None:
@@ -1921,7 +2082,7 @@ def main() -> None:
     log(
         "YOUTUBE_BRIDGE poll_sec="
         + os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "60")
-        + " via=algonism-svyaznoy pending→secretary→reply"
+        + " via=algonism-svyaznoy pending→aiya→reply"
     )
     while True:
         try:
