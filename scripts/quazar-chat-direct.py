@@ -78,6 +78,9 @@ LAWYER_AGENT_BIN = Path(
     os.environ.get("QUAZAR_LAWYER_AGENT", "/usr/local/bin/quazar-lawyer-agent")
 )
 STATE_FILE = Path(os.environ.get("QUAZAR_DIRECT_STATE", "/var/lib/quazar-chat-direct/state.json"))
+LEARNED_FILE = Path(
+    os.environ.get("QUAZAR_AIYA_LEARNED", "/var/lib/quazar-chat-direct/learned.json")
+)
 AIYA_ALIASES = {
     "aiya",
     "Айя",
@@ -118,6 +121,94 @@ def save_state(st: dict) -> None:
     ans = st.get("answered_ids") or []
     st["answered_ids"] = ans[-500:]
     STATE_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2))
+
+
+def question_norm(q: str) -> str:
+    return " ".join((q or "").strip().lower().split())
+
+
+def load_learned() -> dict:
+    if LEARNED_FILE.exists():
+        try:
+            data = json.loads(LEARNED_FILE.read_text())
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_learned(store: dict) -> None:
+    LEARNED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LEARNED_FILE.write_text(json.dumps(store, ensure_ascii=False, indent=2))
+
+
+def recall_learned(question: str) -> str:
+    key = question_norm(question)
+    if not key:
+        return ""
+    item = load_learned().get(key)
+    if isinstance(item, dict):
+        return str(item.get("answer") or "").strip()
+    if isinstance(item, str):
+        return item.strip()
+    return ""
+
+
+def answer_is_worth_learning(answer: str) -> bool:
+    t = (answer or "").strip()
+    if len(t) < 40:
+        return False
+    if t.startswith("{") or t.startswith("["):
+        return False
+    low = t.lower()
+    if any(
+        x in low
+        for x in (
+            "authentication required",
+            "cursor_api_key",
+            "agent login",
+            "внешний мозг недоступен",
+            "память айи пуста",
+            "не приняли запрос",
+        )
+    ):
+        return False
+    if reply_lacks_knowledge(t):
+        return False
+    return True
+
+
+def learn_aiya(api_key: str, question: str, answer: str, source: str = "cursor") -> bool:
+    """Remember an answer: local cache + POST /aiya/learn (blockchain knowledge)."""
+    q = (question or "").strip()
+    a = (answer or "").strip()
+    if not q or not answer_is_worth_learning(a):
+        return False
+    key = question_norm(q)
+    store = load_learned()
+    store[key] = {
+        "question": q,
+        "answer": a[:2500],
+        "source": source,
+        "learned_at": now_iso(),
+    }
+    try:
+        save_learned(store)
+    except Exception as e:
+        log(f"LEARN_LOCAL_FAIL {e}")
+    st, data = http_json(
+        f"{CHAT_BASE.rstrip('/')}/aiya/learn",
+        method="POST",
+        body={"question": q, "answer": a[:2500], "source": source},
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=30,
+    )
+    ok = st in (200, 201) or (
+        isinstance(data, dict) and data.get("status") in ("success", "ok", 200, 201)
+    )
+    log(f"LEARN_{'OK' if ok else 'FAIL'} {st} source={source} q={q[:80]}")
+    return bool(ok)
 
 
 def now_iso() -> str:
@@ -1683,10 +1774,86 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
             f"ответил @{item.get('author') or 'зритель'} "
             f"на канале ({item.get('kind')})."
         )
+        incoming = (
+            f"YouTube: новое сообщение от @{item.get('author') or 'зритель'} "
+            f"({item.get('kind')}): {(item.get('text') or '')[:180]}"
+        )
+        send_chat(incoming)
         if ok:
             send_chat(notice)
         else:
             log(f"YOUTUBE_REPLY_FAIL {posted.get('error')}")
+
+
+def process_mail_events(st: dict, chat_key: str) -> None:
+    """Poll Aiya Gmail via svyaznoy; announce new mail in chat as it arrives."""
+    now_ts = time.time()
+    last = float(st.get("mail_poll_ts") or 0)
+    interval = float(os.environ.get("QUAZAR_MAIL_POLL_SEC", "45"))
+    if now_ts - last < interval:
+        return
+    st["mail_poll_ts"] = now_ts
+    save_state(st)
+
+    result = youtube_agent_cmd(["--cmd", "mail-inbox", "--limit", "12"], timeout=60)
+    if not result.get("ok"):
+        log(f"MAIL_POLL_FAIL {result.get('error') or result.get('reply')}")
+        return
+    data = result.get("data") if isinstance(result.get("data"), dict) else result
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        messages = result.get("messages") if isinstance(result.get("messages"), list) else []
+    invites = []
+    if isinstance(data, dict) and isinstance(data.get("youtubeInvites"), list):
+        invites = data["youtubeInvites"]
+
+    seen = list(st.get("mail_seen_ids") or [])
+    seen_set = set(seen)
+    ids_now = [str(m.get("id") or "") for m in messages if isinstance(m, dict) and m.get("id")]
+    if not st.get("mail_bootstrapped"):
+        st["mail_bootstrapped"] = True
+        st["mail_seen_ids"] = ids_now[:200]
+        save_state(st)
+        log(f"MAIL_BOOTSTRAP seen={len(ids_now)}")
+        return
+
+    fresh = [
+        m
+        for m in messages
+        if isinstance(m, dict) and m.get("id") and str(m.get("id")) not in seen_set
+    ]
+    max_n = int(os.environ.get("QUAZAR_MAIL_REACT_MAX", "3"))
+    for item in fresh[:max_n]:
+        mid = str(item.get("id"))
+        seen_set.add(mid)
+        frm = item.get("from") or "—"
+        subj = item.get("subject") or "(без темы)"
+        snip = (item.get("snippet") or "").strip()
+        log(f"MAIL_EVENT {mid[:12]} {subj[:80]}")
+        lines = [f"Почта Айи: новое письмо.", f"От: {frm}", f"Тема: {subj}"]
+        low = f"{subj} {snip}".lower()
+        if "youtube" in low and ("приглаш" in low or "invite" in low or "редактор" in low):
+            lines.append("Это приглашение на канал YouTube — примите его в Gmail под algonizmail.")
+        elif "заявка" in low and "граждан" in low:
+            lines.append("Похоже на заявку на гражданство — разберу по тексту.")
+            http_json(
+                f"{CHAT_BASE.rstrip('/')}/applications/email/parse",
+                method="POST",
+                body={"subject": subj, "body": snip or subj, "from": frm},
+                headers={"Authorization": f"Bearer {chat_key}"},
+                timeout=30,
+            )
+        elif snip:
+            lines.append(snip[:220])
+        send_chat("\n".join(lines))
+
+    for inv in invites:
+        iid = str((inv or {}).get("id") or "")
+        if iid and iid not in seen_set:
+            seen_set.add(iid)
+
+    st["mail_seen_ids"] = list(seen_set)[-400:]
+    save_state(st)
 
 
 def youtube_chat_status(result: dict) -> str:
@@ -1772,8 +1939,10 @@ def cursor_task_for_citizen(text: str, citizen: str) -> str:
     )
 
 
-def maybe_ask_cursor_fallback(content: str, author: str, reply: str) -> str:
-    """If Aiya has no fact, use Cursor on VPS. Keep original reply if Cursor fails."""
+def maybe_ask_cursor_fallback(
+    content: str, author: str, reply: str, chat_key: str = ""
+) -> str:
+    """If Aiya has no fact, use Cursor on VPS and learn the answer."""
     if not cursor_fallback_enabled():
         return reply
     if not question_worth_cursor(content):
@@ -1781,14 +1950,24 @@ def maybe_ask_cursor_fallback(content: str, author: str, reply: str) -> str:
     need = reply_lacks_knowledge(reply) or question_needs_vps_hands(content)
     if not need:
         return reply
+    cached = recall_learned(content)
+    if cached and not question_needs_vps_hands(content):
+        log("LEARNED_RECALL local")
+        return cached
     log("CURSOR_FALLBACK (Aiya unknown or VPS hands)")
     send_chat("Сверяю по узлу — секунду.")
     result = ask_cursor(cursor_task_for_citizen(content, author), author)
     log(f"CURSOR_FALLBACK_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
     if result.get("ok") and (result.get("reply") or "").strip():
-        return str(result.get("reply")).strip()[:2500]
+        text = str(result.get("reply")).strip()[:2500]
+        if chat_key:
+            learn_aiya(chat_key, content, text, "cursor")
+        return text
     if result.get("ok") and result.get("path") == "direct":
-        return cursor_chat_status(result, content)
+        text = cursor_chat_status(result, content)
+        if chat_key:
+            learn_aiya(chat_key, content, text, "cursor")
+        return text
     log(f"CURSOR_FALLBACK_FAIL {result.get('error')}")
     local = match_fact_reflex(content)
     if local:
@@ -2140,30 +2319,45 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
 
     if wants_cursor(content):
         log("CURSOR_DELEGATE")
-        result = ask_cursor(cursor_task_for_citizen(content, author), author)
-        log(f"CURSOR_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
-        reply = cursor_chat_status(result, content)
+        cached = recall_learned(content)
+        if cached:
+            log("LEARNED_RECALL local")
+            reply = cached
+        else:
+            result = ask_cursor(cursor_task_for_citizen(content, author), author)
+            log(f"CURSOR_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
+            reply = cursor_chat_status(result, content)
+            learn_aiya(chat_key, content, reply, "cursor")
         if qd is not None and not introduced:
             # still introduce once even around cursor path
             reply = qd.intro_text("chat") + "\n\n" + reply
     else:
         idx = next(i for i, x in enumerate(msgs) if x.get("id") == mid)
         history = msgs[: idx + 1]
-        # Local reflex map already missed → OpenRouter fallback only
         extra = status_extra
         if qd is not None:
             extra = extra + "\n\n" + qd.dialogue_instructions("chat", introduced)
-        reply, src = ask_aiya_answer(chat_key, f"{author}: {content}", policy_extra=extra)
+        cached = recall_learned(content)
+        if cached:
+            log("LEARNED_RECALL local")
+            reply, src = cached, "memory"
+        else:
+            # Clean question only — do not bake author/status into the knowledge key.
+            reply, src = ask_aiya_answer(chat_key, content, policy_extra=extra)
         if reply:
             log(f"AIYA_ANSWER source={src}")
         else:
             log("AIYA_ANSWER empty → OpenRouter as Aiya fallback")
             reply = generate_reply(or_key, models, history, f"{author}: {content}", policy_extra=extra)
-        if not reply:
+        if src == "memory" and not question_needs_vps_hands(content):
+            pass
+        elif not reply:
             log("NO_REPLY_LLM → Cursor fallback")
-            reply = maybe_ask_cursor_fallback(content, author, openrouter_unavailable_reply())
+            reply = maybe_ask_cursor_fallback(
+                content, author, openrouter_unavailable_reply(), chat_key
+            )
         else:
-            reply = maybe_ask_cursor_fallback(content, author, reply)
+            reply = maybe_ask_cursor_fallback(content, author, reply, chat_key)
         if not (reply or "").strip():
             reply = openrouter_unavailable_reply()
         low = reply.lower()
@@ -2210,9 +2404,11 @@ def main() -> None:
     save_state(st)
     log(f"SEEDED answered={len(answered)}")
     log(
-        "YOUTUBE_BRIDGE poll_sec="
+        "WATCH youtube_sec="
         + os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "60")
-        + " via=algonism-svyaznoy pending→aiya→reply"
+        + " mail_sec="
+        + os.environ.get("QUAZAR_MAIL_POLL_SEC", "45")
+        + " via=algonism-svyaznoy"
     )
     while True:
         try:
@@ -2223,6 +2419,10 @@ def main() -> None:
             process_youtube_events(st, or_key, models)
         except Exception as e:
             log(f"YOUTUBE_LOOP_ERR {e}")
+        try:
+            process_mail_events(st, chat_key)
+        except Exception as e:
+            log(f"MAIL_LOOP_ERR {e}")
         time.sleep(POLL_SEC)
 
 

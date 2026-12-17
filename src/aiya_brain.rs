@@ -2,9 +2,9 @@
 //!
 //! Canon: Aiya answers from its knowledge base (learned answers). When it does not
 //! know an answer, it uses an external brain — a citizen-contributed AI resource
-//! (keys stored with the citizen, usable only while their passport is valid) — and
-//! remembers the answer (learns). Aiya is the single entity; the external AI is a
-//! resource it uses, not a separate agent.
+//! (keys stored with the citizen, usable only while their passport is valid) — or
+//! Cursor on the VPS (`RX_CURSOR_FALLBACK`) — and remembers the answer (learns).
+//! Next time the same question is served from memory. Aiya is the single entity.
 
 use axum::{
     extract::{Extension, State},
@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::resources;
 use crate::response::ApiResponse;
+use crate::types::Role;
 use crate::AppState;
 
 type R = Result<Json<ApiResponse>, (StatusCode, Json<ApiResponse>)>;
@@ -240,6 +241,9 @@ pub async fn answer_handler(
 pub struct LearnBody {
     pub question: String,
     pub answer: String,
+    /// `manual` | `cursor` | `chat` — defaults to manual.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 // --- Watcher wiring: answer pending comments and reply via svyaznoy ---
@@ -434,14 +438,25 @@ pub async fn learn_handler(
     Extension(auth): Extension<AuthContext>,
     Json(body): Json<LearnBody>,
 ) -> R {
-    if !auth.is_admin() {
-        return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Учит Айю только Айя/Founder"))));
+    // Founder/Aiya teach; Agent (chat-direct = mouth of Aiya) may record Cursor answers.
+    if auth.is_node || !(auth.is_admin() || matches!(auth.role, Role::Agent)) {
+        return Err((StatusCode::FORBIDDEN, Json(ApiResponse::error("Учит Айю только Айя/Founder/агент узла"))));
     }
     if body.question.trim().is_empty() || body.answer.trim().is_empty() {
         return Err(bad("question and answer are required"));
     }
-    learn(&state, &body.question, &body.answer, "manual", None)
+    let src = body
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let src = match src {
+        "cursor" | "chat" | "external" | "manual" => src,
+        _ => "manual",
+    };
+    learn(&state, &body.question, &body.answer, src, None)
         .await
         .map_err(bad)?;
-    Ok(Json(ApiResponse::success(json!({ "learned": true }))))
+    Ok(Json(ApiResponse::success(json!({ "learned": true, "source": src }))))
 }
