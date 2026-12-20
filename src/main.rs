@@ -27,6 +27,7 @@ mod channel;
 mod chain_events;
 mod chat;
 mod candidate_chat;
+mod security_gate;
 mod client_ip;
 mod citizen;
 mod city_pass;

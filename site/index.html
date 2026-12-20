@@ -4082,6 +4082,7 @@ body.modal-open { overflow: hidden; }
 
       function isChatSessionAuthError(status, data) {
         var msg = String((data && (data.error || data.message)) || '');
+        if (msg.indexOf('Айя отклонила') !== -1) return false;
         return status === 403
           || msg.indexOf('подтвердите email') !== -1;
       }
@@ -4610,11 +4611,15 @@ body.modal-open { overflow: hidden; }
             });
             setChatStatus('live', 'Айя · ' + chatRoleLabel(emailChatRole));
           }).catch(function (err) {
+            if (err && err.message && err.message.indexOf('Айя отклонила') !== -1) {
+              setChatStatus('error', err.message);
+              return;
+            }
             if (err && err.status === 403) {
               handleCandidateSessionExpired(err);
               return;
             }
-            setChatStatus('error', 'Не удалось отправить сообщение');
+            setChatStatus('error', (err && err.message) || 'Не удалось отправить сообщение');
           }).finally(function () {
             chatSendBtn.disabled = false;
             chatInput.focus();
@@ -4645,8 +4650,8 @@ body.modal-open { overflow: hidden; }
           } else {
             throw new Error((data && data.error) || 'Ошибка отправки');
           }
-        }).catch(function () {
-          setChatStatus('error', 'Не удалось отправить сообщение');
+        }).catch(function (err) {
+          setChatStatus('error', (err && err.message) || 'Не удалось отправить сообщение');
         }).finally(function () {
           chatSendBtn.disabled = false;
           chatInput.focus();

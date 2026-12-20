@@ -70,6 +70,15 @@ pub async fn receive_gossip_chat_message(
     state: &Arc<AppState>,
     message: ChatMessageRow,
 ) -> Result<ApiResponse, String> {
+    let sb = crate::security_gate::inspect_signal(
+        &message.content,
+        &message.citizen_id,
+        &message.citizen_name,
+    )
+    .await;
+    if !sb.allow {
+        return Err(sb.blocked_message());
+    }
     match chat::insert_gossip_message(&state.db, &message).await {
         Ok(chat::GossipInsertResult::Inserted) => {
             crate::channel::notify_chat_message(state, &message, None).await;

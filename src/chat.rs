@@ -164,7 +164,7 @@ impl ChatError {
         Self::Message(msg.into())
     }
 
-    fn forbidden(msg: impl Into<String>) -> Self {
+    pub(crate) fn forbidden(msg: impl Into<String>) -> Self {
         Self::Forbidden(msg.into())
     }
 
@@ -751,6 +751,10 @@ pub async fn send_message(
     ensure_active_status(&status)?;
 
     let content = validate_message_content(&req.content)?;
+    let sb = crate::security_gate::inspect_signal(&content, &citizen_id, &citizen_name).await;
+    if !sb.allow {
+        return Err(ChatError::forbidden(sb.blocked_message()));
+    }
     let session_id = get_or_create_session(&state, &citizen_id).await?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now();
@@ -1434,6 +1438,7 @@ pub async fn gossip_chat_message_handler(
 ) -> impl IntoResponse {
     match crate::gossip::receive_gossip_chat_message(&state, message).await {
         Ok(resp) => Json(resp).into_response(),
+        Err(msg) if msg.starts_with("Айя отклонила") => response::forbidden(msg),
         Err(msg) => response::bad_request(msg),
     }
 }

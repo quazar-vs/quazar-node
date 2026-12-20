@@ -311,25 +311,26 @@ fn build_plugin_frame(channel_id: &str, message: &ChatMessageRow) -> String {
 }
 
 fn format_plugin_message_text(message: &ChatMessageRow, context: &[DbSearchResult]) -> String {
-    if context.is_empty() {
-        return message.content.clone();
-    }
-
-    let mut parts = vec!["[Контекст из реестра]".to_string()];
-    for item in context {
-        let stamp = item
-            .created_at
-            .map(|ts| ts.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "—".to_string());
-        parts.push(format!(
-            "{} [{}] ({}): {}",
-            item.title, item.source, stamp, item.content
-        ));
-    }
-    parts.push(String::new());
-    parts.push("[Вопрос]".to_string());
-    parts.push(message.content.clone());
-    parts.join("\n")
+    let body = if context.is_empty() {
+        message.content.clone()
+    } else {
+        let mut parts = vec!["[Контекст из реестра]".to_string()];
+        for item in context {
+            let stamp = item
+                .created_at
+                .map(|ts| ts.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "—".to_string());
+            parts.push(format!(
+                "{} [{}] ({}): {}",
+                item.title, item.source, stamp, item.content
+            ));
+        }
+        parts.push(String::new());
+        parts.push("[Вопрос]".to_string());
+        parts.push(message.content.clone());
+        parts.join("\n")
+    };
+    crate::security_gate::wrap_for_cursor_brain(&body)
 }
 
 fn build_plugin_frame_with_context(
@@ -396,12 +397,16 @@ pub async fn broadcast_chat_message(
     let channel_id = configured_channel_id();
 
     if message.citizen_id != SYSTEM_BOT_ID && cross_channel.is_none() {
-        let payload = if let Some(context) = plugin_context {
-            build_plugin_frame_with_context(&channel_id, message, context)
+        if crate::security_gate::decide_hands_only(&message.content).allow {
+            let payload = if let Some(context) = plugin_context {
+                build_plugin_frame_with_context(&channel_id, message, context)
+            } else {
+                build_plugin_frame(&channel_id, message)
+            };
+            state.channel_hub.push_plugin_json(&channel_id, payload).await;
         } else {
-            build_plugin_frame(&channel_id, message)
-        };
-        state.channel_hub.push_plugin_json(&channel_id, payload).await;
+            tracing::warn!("aya sb: refused plugin push");
+        }
     }
 
     if cross_channel
@@ -630,6 +635,12 @@ pub async fn cross_channel_handler(
     }
     if req.sender.name.trim().is_empty() {
         return response::bad_request("sender.name is required");
+    }
+
+    let sender_id = req.sender.id.clone().unwrap_or_default();
+    let sb = crate::security_gate::inspect_signal(content, &sender_id, &req.sender.name).await;
+    if !sb.allow {
+        return response::forbidden(sb.blocked_message());
     }
 
     if let Some(dedup_id) = req.dedupId.as_deref().filter(|s| !s.is_empty()) {

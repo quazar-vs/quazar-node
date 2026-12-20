@@ -563,6 +563,16 @@ pub async fn candidate_send_message_handler(
         Err(e) => return e.into_api_response(),
     };
 
+    let sb = crate::security_gate::inspect_signal(
+        &content,
+        &identity.citizen_id,
+        &identity.display_name,
+    )
+    .await;
+    if !sb.allow {
+        return ChatError::forbidden(sb.blocked_message()).into_api_response();
+    }
+
     let row = match insert_portal_message(&state, &identity, &content).await {
         Ok(r) => r,
         Err(e) => return e.into_api_response(),
