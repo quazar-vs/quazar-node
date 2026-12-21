@@ -2459,7 +2459,7 @@ body.modal-open { overflow: hidden; }
           <a href="/documents.html">Документы</a>
           <a href="/documents.html#dna">ДНК Алгонизма</a>
           <a href="#apply">Портал заявок</a>
-          <a href="mailto:quazardr@gmail.com">quazardr@gmail.com</a>
+          <a href="mailto:algonizmail@gmail.com">algonizmail@gmail.com</a>
         </div>
       </div>
     </div>
@@ -2474,7 +2474,7 @@ body.modal-open { overflow: hidden; }
       <div class="constitution-body">
         <div id="registerStep1">
           <div class="register-step-label">Шаг 1 из 2 · Укажите ваш email</div>
-          <p class="register-intro">Подтвердите email для входа. Код подтверждения придёт с <strong>quazardr@gmail.com</strong>.</p>
+          <p class="register-intro">Подтвердите email для входа. Код подтверждения придёт с <strong>algonizmail@gmail.com</strong>.</p>
           <form id="registerForm" novalidate>
             <div class="form-group">
               <label for="regEmail">Ваш email <span class="hint">(куда придёт код)</span></label>
@@ -2499,7 +2499,7 @@ body.modal-open { overflow: hidden; }
 
         <div id="registerStep2" hidden>
           <div class="register-step-label">Шаг 2 из 2 · Введите код из письма</div>
-          <p class="register-intro">Код отправлен на <strong id="registerEmailDisplay"></strong> с <strong id="registerFromDisplay">quazardr@gmail.com</strong>. Введите 6-значный код из письма. Код действителен 10 минут.</p>
+          <p class="register-intro">Код отправлен на <strong id="registerEmailDisplay"></strong> с <strong id="registerFromDisplay">algonizmail@gmail.com</strong>. Введите 6-значный код из письма. Код действителен 10 минут.</p>
           <form id="verifyForm" novalidate>
             <div class="form-group">
               <label for="verifyCode">Код подтверждения</label>
@@ -3203,7 +3203,7 @@ body.modal-open { overflow: hidden; }
       var backToEmailBtn = document.getElementById('backToEmail');
       var registerCloseSuccess = document.getElementById('registerCloseSuccess');
 
-      var QUAZAR_EMAIL = 'quazardr@gmail.com';
+      var QUAZAR_EMAIL = 'algonizmail@gmail.com';
 
       function isPrivateLanHost(hostname) {
         return /^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
@@ -3832,7 +3832,7 @@ body.modal-open { overflow: hidden; }
             clearVerifiedEmail();
             var message = err.name === 'AbortError'
               ? 'Превышено время ожидания. Проверьте соединение и попробуйте снова.'
-              : (err.message || 'Не удалось отправить код. Попробуйте позже или напишите на quazardr@gmail.com');
+              : (err.message || 'Не удалось отправить код. Попробуйте позже или напишите на algonizmail@gmail.com');
             showRegisterError(registerError, message);
           })
           .finally(function () {
