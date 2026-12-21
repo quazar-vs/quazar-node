@@ -49,7 +49,7 @@ services:
       PASSPORT_DOWNLOAD_URL: ${PASSPORT_DOWNLOAD_URL:-https://github.com/quazar-vs/quazar-passport/releases}
       QUAZAR_PORT: "8080"
       QUAZAR_SYNC_INTERVAL_SECS: "60"
-      QUAZAR_CORS_ORIGINS: ${QUAZAR_CORS_ORIGINS:-https://quazar.website}
+      QUAZAR_CORS_ORIGINS: ${QUAZAR_CORS_ORIGINS:-https://quazar.website,https://www.quazar.website,https://algonism.apps.grok.bot}
       QUAZAR_BOOTSTRAP_PEERS: QZ-NODE-2@http://quazar-node-2:8080
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
@@ -89,7 +89,7 @@ services:
       PASSPORT_DOWNLOAD_URL: ${PASSPORT_DOWNLOAD_URL:-https://github.com/quazar-vs/quazar-passport/releases}
       QUAZAR_PORT: "8080"
       QUAZAR_SYNC_INTERVAL_SECS: "60"
-      QUAZAR_CORS_ORIGINS: ${QUAZAR_CORS_ORIGINS:-https://quazar.website}
+      QUAZAR_CORS_ORIGINS: ${QUAZAR_CORS_ORIGINS:-https://quazar.website,https://www.quazar.website,https://algonism.apps.grok.bot}
       QUAZAR_BOOTSTRAP_PEERS: QZ-NODE-1@http://quazar-node:8080
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}

@@ -165,6 +165,7 @@ fn default_dev_cors_origins() -> Vec<HeaderValue> {
         "http://127.0.0.1:5500",
         "https://quazar.website",
         "https://www.quazar.website",
+        "https://algonism.apps.grok.bot",
         "null",
     ]
     .iter()

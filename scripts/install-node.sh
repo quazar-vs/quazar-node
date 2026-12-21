@@ -398,7 +398,7 @@ umask 077
     echo "QUAZAR_BOOTSTRAP_PEERS=${bootstrap_peers}"
   fi
   echo "QUAZAR_SYNC_INTERVAL_SECS=60"
-  echo "QUAZAR_CORS_ORIGINS=https://quazar.website"
+  echo "QUAZAR_CORS_ORIGINS=https://quazar.website,https://www.quazar.website,https://algonism.apps.grok.bot"
   echo "QUAZAR_TRUSTED_PROXIES="
   echo "RUST_LOG=info"
 } >"$ENV_FILE"
