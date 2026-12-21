@@ -253,7 +253,7 @@ pub async fn citizenship_application_handler(
     }
 
     let Some(smtp) = SmtpConfig::from_env() else {
-        tracing::error!("SMTP not configured (SMTP_* / GMAIL_*)");
+        tracing::error!("Gmail OAuth or SMTP is not configured");
         return response::internal_error(
             "Отправка email не настроена на сервере. Обратитесь к администратору.",
         );

@@ -1634,6 +1634,7 @@ name = "quazar_registry"
 version = "0.7.0"
 dependencies = [
  "axum",
+ "base64",
  "bcrypt",
  "bytes",
  "chrono",

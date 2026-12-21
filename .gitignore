@@ -4,6 +4,8 @@
 *.pid
 *.log
 .env
+data/gmail_oauth.json
+data/gmail_oauth.json.tmp
 coinex-bot.env
 agent/.env
 agent/state.json

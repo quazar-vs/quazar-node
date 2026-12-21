@@ -32,13 +32,24 @@ impl SmtpConfig {
             .unwrap_or_else(|_| user.clone());
         let app_password = std::env::var("SMTP_PASSWORD")
             .or_else(|_| std::env::var("GMAIL_APP_PASSWORD"))
-            .ok()?;
-        if user.trim().is_empty() || app_password.trim().is_empty() {
+            .unwrap_or_default();
+        if user.trim().is_empty() {
+            return None;
+        }
+        let oauth = crate::gmail_oauth::is_connected();
+        if app_password.trim().is_empty() && !oauth {
             return None;
         }
         let host = match std::env::var("SMTP_HOST") {
-            // Explicit empty host disables outbound SMTP (soft-fail at call sites).
-            Ok(h) if h.trim().is_empty() => return None,
+            // Explicit empty host disables outbound SMTP (soft-fail at call sites)
+            // unless Gmail OAuth is already connected.
+            Ok(h) if h.trim().is_empty() => {
+                if oauth {
+                    "smtp.gmail.com".to_string()
+                } else {
+                    return None;
+                }
+            }
             Ok(h) => h.trim().to_string(),
             Err(_) => "smtp.gmail.com".to_string(),
         };
@@ -201,6 +212,15 @@ fn from_mailbox(config: &SmtpConfig) -> Result<Mailbox, String> {
     ))
 }
 
+async fn send_via_oauth(
+    config: &SmtpConfig,
+    to_email: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), String> {
+    crate::gmail_oauth::send_text(&config.from_name, &config.user, to_email, subject, body).await
+}
+
 fn send_plain_email_blocking(
     config: &SmtpConfig,
     to_email: &str,
@@ -231,13 +251,13 @@ pub struct EmailAttachment {
     pub content: String,
 }
 
-fn send_email_with_attachments_blocking(
+fn build_email_with_attachments(
     config: &SmtpConfig,
     to_email: &str,
     subject: &str,
     body: String,
     attachments: Vec<EmailAttachment>,
-) -> Result<(), String> {
+) -> Result<Message, String> {
     let mut multipart = MultiPart::mixed().singlepart(
         SinglePart::builder()
             .header(ContentType::TEXT_PLAIN)
@@ -250,14 +270,24 @@ fn send_email_with_attachments_blocking(
         multipart = multipart.singlepart(Attachment::new(att.filename).body(att.content, ctype));
     }
 
-    let email = Message::builder()
+    Message::builder()
         .from(from_mailbox(config)?)
         .to(to_email
             .parse()
             .map_err(|e| format!("invalid recipient address: {e}"))?)
         .subject(subject)
         .multipart(multipart)
-        .map_err(|e| format!("failed to build email: {e}"))?;
+        .map_err(|e| format!("failed to build email: {e}"))
+}
+
+fn send_email_with_attachments_blocking(
+    config: &SmtpConfig,
+    to_email: &str,
+    subject: &str,
+    body: String,
+    attachments: Vec<EmailAttachment>,
+) -> Result<(), String> {
+    let email = build_email_with_attachments(config, to_email, subject, body, attachments)?;
 
     build_mailer(config)?
         .send(&email)
@@ -273,6 +303,24 @@ async fn send_email_with_attachments(
     body: String,
     attachments: Vec<EmailAttachment>,
 ) -> Result<(), String> {
+    if crate::gmail_oauth::is_connected() {
+        let config = config.clone();
+        let to_email = to_email.to_string();
+        let subject = subject.to_string();
+        return timeout(Duration::from_secs(25), async move {
+            let email = build_email_with_attachments(
+                &config,
+                &to_email,
+                &subject,
+                body,
+                attachments,
+            )?;
+            crate::gmail_oauth::send_rfc822(&email.formatted()).await
+        })
+        .await
+        .map_err(|_| "Отправка письма через Google истекла по времени".to_string())?;
+    }
+
     let config = config.clone();
     let to_email = to_email.to_string();
     let subject = subject.to_string();
@@ -303,6 +351,15 @@ async fn send_plain_email(
     subject: &str,
     body: String,
 ) -> Result<(), String> {
+    if crate::gmail_oauth::is_connected() {
+        return timeout(
+            Duration::from_secs(25),
+            send_via_oauth(config, to_email, subject, &body),
+        )
+        .await
+        .map_err(|_| "Отправка письма через Google истекла по времени".to_string())?;
+    }
+
     let config = config.clone();
     let to_email = to_email.to_string();
     let subject = subject.to_string();

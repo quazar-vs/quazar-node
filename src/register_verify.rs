@@ -396,7 +396,7 @@ pub async fn send_code_handler(
         }
         Err(message) => {
             if message.contains("не настроена") {
-                tracing::error!("SMTP not configured (SMTP_* / GMAIL_*)");
+                tracing::error!("Gmail OAuth or SMTP is not configured");
                 return response::internal_error(
                     "Отправка email не настроена на сервере. Обратитесь к администратору.",
                 );
