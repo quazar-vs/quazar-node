@@ -9,11 +9,12 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-const GMAIL_SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+const GMAIL_SEND_SCOPE: &str =
+    "https://www.googleapis.com/auth/gmail.send email";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SEND_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send";
-const PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
+const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
 #[derive(Debug, Deserialize)]
 pub struct CallbackQuery {
@@ -38,9 +39,8 @@ struct TokenResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct GmailProfile {
-    #[serde(rename = "emailAddress")]
-    email_address: Option<String>,
+struct UserInfo {
+    email: Option<String>,
 }
 
 #[derive(Clone)]
@@ -257,22 +257,21 @@ async fn parse_token_response(
 
 async fn profile_email(access_token: &str) -> Result<String, String> {
     let resp = reqwest::Client::new()
-        .get(PROFILE_URL)
+        .get(USERINFO_URL)
         .bearer_auth(access_token)
         .send()
         .await
-        .map_err(|e| format!("gmail profile: {e}"))?;
+        .map_err(|e| format!("oauth userinfo: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("gmail profile HTTP {}", resp.status()));
+        return Err(format!("oauth userinfo HTTP {}", resp.status()));
     }
-    let profile: GmailProfile = resp
+    let info: UserInfo = resp
         .json()
         .await
-        .map_err(|e| format!("gmail profile json: {e}"))?;
-    profile
-        .email_address
+        .map_err(|e| format!("oauth userinfo json: {e}"))?;
+    info.email
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "gmail profile: нет emailAddress".to_string())
+        .ok_or_else(|| "oauth userinfo: нет email".to_string())
 }
 
 pub async fn send_rfc822(raw: &[u8]) -> Result<(), String> {
