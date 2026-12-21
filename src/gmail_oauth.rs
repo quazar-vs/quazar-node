@@ -327,7 +327,7 @@ pub async fn connect_handler() -> Response {
         q.append_pair("response_type", "code");
         q.append_pair("scope", GMAIL_SEND_SCOPE);
         q.append_pair("access_type", "offline");
-        q.append_pair("prompt", "consent");
+        q.append_pair("prompt", "select_account consent");
         q.append_pair("state", &state);
         q.append_pair("login_hint", &gmail_user());
     }
