@@ -2,8 +2,9 @@
 //! uses (email → email, site/app chat → chat, YouTube comments → YouTube comments).
 //!
 //! Channels: Chat (site/app, system bot in the chat room), Email (SMTP), YouTube
-//! (svyaznoy reply). The brain generates the reply; this skill routes it back through
-//! the originating channel and records the conversation outcome (experience).
+//! (svyaznoy reply), Telegram (svyaznoy send). The brain generates the reply; this
+//! skill routes it back through the originating channel and records the conversation
+//! outcome (experience).
 
 use axum::{
     extract::{Extension, Path, State},
@@ -28,6 +29,8 @@ pub enum Channel {
     Email,
     /// YouTube comments.
     YouTube,
+    /// Telegram channel / bot chat given to Aiya.
+    Telegram,
 }
 
 impl Channel {
@@ -36,6 +39,7 @@ impl Channel {
             Channel::Chat => "chat",
             Channel::Email => "email",
             Channel::YouTube => "youtube",
+            Channel::Telegram => "telegram",
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
@@ -43,6 +47,7 @@ impl Channel {
             "chat" | "site" | "app" => Some(Channel::Chat),
             "email" | "mail" | "почта" => Some(Channel::Email),
             "youtube" | "comment" | "comments" => Some(Channel::YouTube),
+            "telegram" | "tg" | "телеграм" | "телеграмм" => Some(Channel::Telegram),
             _ => None,
         }
     }
@@ -127,6 +132,28 @@ pub async fn notify_citizen(
                 return Err("не удалось ответить в YouTube".into());
             }
             Ok("youtube")
+        }
+        Channel::Telegram => {
+            let chat_id = reply_target.filter(|s| !s.is_empty()).ok_or(
+                "нужен chat_id канала/чата Telegram (reply_target)",
+            )?;
+            let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")
+                .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
+                .unwrap_or_else(|_| "algonism-svyaznoy".to_string());
+            let out = tokio::process::Command::new(agent)
+                .arg("--cmd")
+                .arg("telegram-send")
+                .arg("--channel")
+                .arg(chat_id)
+                .arg("--text")
+                .arg(message)
+                .output()
+                .await
+                .map_err(|e| format!("telegram: {e}"))?;
+            if !out.status.success() {
+                return Err("не удалось отправить в Telegram".into());
+            }
+            Ok("telegram")
         }
     }
 }

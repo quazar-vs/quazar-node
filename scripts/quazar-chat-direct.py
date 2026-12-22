@@ -861,6 +861,41 @@ def identity_fact_reply() -> str:
     return AWAKENING
 
 
+def is_self_identity_question(text: str) -> bool:
+    """Citizen asks who they are (not who Aiya is)."""
+    low = (text or "").lower().replace("ё", "е").strip()
+    if not low:
+        return False
+    if is_identity_question(text):
+        return False
+    compact = " ".join(
+        "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in low).split()
+    )
+    keys = (
+        "кто я",
+        "так кто я",
+        "а кто я",
+        "кто я такой",
+        "кто я такая",
+        "как меня зовут",
+        "мой статус",
+        "моя роль",
+        "не знаешь кто я",
+        "не знаешь кто я такой",
+    )
+    return any(k in compact for k in keys)
+
+
+def peer_self_reply(peer: dict) -> str:
+    name = peer.get("name") or "без имени"
+    cid = peer.get("citizen_id") or "—"
+    role = peer.get("role") or peer.get("label") or "—"
+    label = peer.get("label") or role
+    return (
+        f"Вы в реестре узла: **{name}**, id `{cid}`, роль **{role}** ({label})."
+    )
+
+
 def is_catalog_question(text: str) -> bool:
     """Citizen asks whether a separate product/service catalog exists."""
     low = (text or "").lower().replace("ё", "е")
@@ -1097,7 +1132,9 @@ def citizenship_path_reply() -> str:
     )
 
 
-def match_fact_reflex(content: str, chat_key: str = "") -> tuple[str, str] | None:
+def match_fact_reflex(
+    content: str, chat_key: str = "", peer: dict | None = None
+) -> tuple[str, str] | None:
     """
     Local map from Republic Svod of Reflexes (fact replies only).
     Canon: docs/algonism/REFLEXES.md. OpenRouter is NOT used here.
@@ -1111,6 +1148,8 @@ def match_fact_reflex(content: str, chat_key: str = "") -> tuple[str, str] | Non
         return ("RX_THREE_SVODS_EXPLAIN", three_svods_fact_reply())
     if is_identity_question(content):
         return ("RX_STATUS_NAVIGATE", identity_fact_reply())
+    if is_self_identity_question(content) and peer:
+        return ("RX_STATUS_NAVIGATE", peer_self_reply(peer))
     if is_hermes_question(content):
         return ("RX_STATUS_NAVIGATE", hermes_fact_reply())
     if is_catalog_question(content):
@@ -1662,7 +1701,8 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
         )
 
     yt_channel = (
-        os.environ.get("YOUTUBE_CHANNEL_TITLE")
+        item.get("watchChannelTitle")
+        or os.environ.get("YOUTUBE_CHANNEL_TITLE")
         or os.environ.get("QUAZAR_YOUTUBE_CHANNEL_TITLE")
         or os.environ.get("YOUTUBE_CHANNEL_ID")
         or os.environ.get("QUAZAR_YOUTUBE_CHANNEL_ID")
@@ -1769,10 +1809,11 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
                     "via": "secretary-bridge",
                 },
             )
+        ch_name = item.get("watchChannelTitle") or "канал"
         notice = (
             f"YouTube: {'познакомился и ' if first_intro else ''}"
             f"ответил @{item.get('author') or 'зритель'} "
-            f"на канале ({item.get('kind')})."
+            f"на канале {ch_name} ({item.get('kind')})."
         )
         incoming = (
             f"YouTube: новое сообщение от @{item.get('author') or 'зритель'} "
@@ -1856,6 +1897,61 @@ def process_mail_events(st: dict, chat_key: str) -> None:
     save_state(st)
 
 
+def process_telegram_events(st: dict) -> None:
+    """Poll Telegram channel/bot via svyaznoy; announce new posts in chat."""
+    now_ts = time.time()
+    last = float(st.get("telegram_poll_ts") or 0)
+    interval = float(os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45"))
+    if now_ts - last < interval:
+        return
+    st["telegram_poll_ts"] = now_ts
+    save_state(st)
+
+    result = youtube_agent_cmd(["--cmd", "telegram-updates", "--limit", "12"], timeout=40)
+    if not result.get("ok"):
+        err = str(result.get("error") or result.get("reply") or "")
+        if "not configured" in err.lower() or "не настроен" in err.lower():
+            return
+        log(f"TELEGRAM_POLL_FAIL {err[:200]}")
+        return
+    data = result.get("data") if isinstance(result.get("data"), dict) else result
+    if data.get("configured") is False:
+        return
+    updates = data.get("updates") if isinstance(data, dict) else None
+    if not isinstance(updates, list):
+        updates = result.get("updates") if isinstance(result.get("updates"), list) else []
+    if not updates:
+        return
+
+    seen = list(st.get("telegram_seen_ids") or [])
+    seen_set = set(seen)
+    max_n = int(os.environ.get("QUAZAR_TELEGRAM_REACT_MAX", "3"))
+    n = 0
+    for item in updates:
+        if not isinstance(item, dict):
+            continue
+        uid = str(item.get("updateId") or "")
+        if not uid or uid in seen_set:
+            continue
+        seen_set.add(uid)
+        n += 1
+        if n > max_n:
+            continue
+        title = item.get("chatTitle") or "Telegram"
+        kind = item.get("kind") or "message"
+        author = item.get("from") or ""
+        text = (item.get("text") or "").strip()
+        log(f"TELEGRAM_EVENT {uid} {title} {kind}")
+        lines = [f"Telegram ({title}): новый {kind}."]
+        if author:
+            lines.append(f"От: @{author}" if not author.startswith("@") else f"От: {author}")
+        if text:
+            lines.append(text[:400])
+        send_chat("\n".join(lines))
+    st["telegram_seen_ids"] = list(seen_set)[-400:]
+    save_state(st)
+
+
 def youtube_chat_status(result: dict) -> str:
     if result.get("reply"):
         return str(result["reply"]).strip()
@@ -1877,6 +1973,9 @@ _UNKNOWN_MARKERS = (
     "память айи пуста",
     "внешний мозг недоступен",
     "уточни вопрос по квазару",
+    "свободный ответ сейчас недоступен",
+    "не приняли запрос",
+    "обновить ключи",
 )
 
 _CURSOR_HANDS_KEYS = (
@@ -1908,7 +2007,7 @@ def cursor_fallback_enabled() -> bool:
 
 def question_worth_cursor(text: str) -> bool:
     t = (text or "").strip()
-    if len(t) < 12:
+    if len(t) < 5:
         return False
     low = t.lower().replace("ё", "е").rstrip("!.?")
     if low in ("спасибо", "привет", "пока", "ок", "хорошо", "понял", "ясно", "ага"):
@@ -1940,15 +2039,25 @@ def cursor_task_for_citizen(text: str, citizen: str) -> str:
 
 
 def maybe_ask_cursor_fallback(
-    content: str, author: str, reply: str, chat_key: str = ""
+    content: str,
+    author: str,
+    reply: str,
+    chat_key: str = "",
+    force: bool = False,
 ) -> str:
     """If Aiya has no fact, use Cursor on VPS and learn the answer."""
     if not cursor_fallback_enabled():
         return reply
-    if not question_worth_cursor(content):
+    if not force and not question_worth_cursor(content):
+        log(f"CURSOR_SKIP too_short q={content[:40]!r}")
         return reply
-    need = reply_lacks_knowledge(reply) or question_needs_vps_hands(content)
+    need = (
+        force
+        or reply_lacks_knowledge(reply)
+        or question_needs_vps_hands(content)
+    )
     if not need:
+        log("CURSOR_SKIP reply looks factual")
         return reply
     cached = recall_learned(content)
     if cached and not question_needs_vps_hands(content):
@@ -2176,7 +2285,7 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
                 log("SEND_FAIL")
             return
 
-    matched = match_fact_reflex(content, chat_key)
+    matched = match_fact_reflex(content, chat_key, peer)
     if matched:
         rx_code, reply = matched
         log(f"LOCAL_REFLEX {rx_code}")
@@ -2354,7 +2463,7 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
         elif not reply:
             log("NO_REPLY_LLM → Cursor fallback")
             reply = maybe_ask_cursor_fallback(
-                content, author, openrouter_unavailable_reply(), chat_key
+                content, author, "", chat_key, force=True
             )
         else:
             reply = maybe_ask_cursor_fallback(content, author, reply, chat_key)
@@ -2408,6 +2517,8 @@ def main() -> None:
         + os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "60")
         + " mail_sec="
         + os.environ.get("QUAZAR_MAIL_POLL_SEC", "45")
+        + " telegram_sec="
+        + os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45")
         + " via=algonism-svyaznoy"
     )
     while True:
@@ -2423,6 +2534,10 @@ def main() -> None:
             process_mail_events(st, chat_key)
         except Exception as e:
             log(f"MAIL_LOOP_ERR {e}")
+        try:
+            process_telegram_events(st)
+        except Exception as e:
+            log(f"TELEGRAM_LOOP_ERR {e}")
         time.sleep(POLL_SEC)
 
 

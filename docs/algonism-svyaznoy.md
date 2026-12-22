@@ -10,7 +10,7 @@
 |------|------------|----------------|
 | **Секретарь** (`quazar-chat-direct`) | Решает *что* сказать / сделать; делегирует внешнее действие CLI связного | Не держит внешние токены; не зовёт Google/YouTube/IMAP/SMTP API напрямую |
 | **Алгонизм-связной** | Хранит/читает ключи доступа; выполняет внешние вызовы; возвращает факты Секретарю | Не подменяет мозг Секретаря (не сочиняет политику ответа сам) |
-| **Внешний сервис** | YouTube, Gmail (IMAP/SMTP агента), будущие API | — |
+| **Внешний сервис** | YouTube, Gmail (IMAP/SMTP агента), Telegram Bot API | — |
 
 **Правило:** у Секретаря нет прямого доступа к внешним сервисам — только через связного.  
 Ключи доступа к внешним сервисам принадлежат **связному**, не Секретарю и не промпту Секретаря.
@@ -42,6 +42,8 @@ YouTube — **одна из подсистем** связного, не его �
   youtube -> ../youtube            # symlink: YouTube OAuth/state (reuse)
   email.env.example                # шаблон IMAP (в git / в дереве)
   email.env                        # РЕАЛЬНЫЕ IMAP-секреты (НЕ в git)
+  telegram.env.example             # шаблон бота канала (в git)
+  telegram.env                     # TELEGRAM_BOT_TOKEN (НЕ в git; chmod 600)
 ```
 
 ### YouTube (credentials связного)
@@ -68,7 +70,7 @@ Legacy reference (не рабочий контур Секретаря): `/root/.
 Секретарь **не** получает `IMAP_PASSWORD` / app password в промпт и **не** читает `.env` ради почты агента.  
 Один Gmail App Password часто подходит и для SMTP узла, и для IMAP связного — но **копии раздельные**: пароль в `.env` узла ≠ автоматический доступ связного; для агента положить значение в `email.env`.
 
-**Не коммитить** `email.env`, `google_token.json`, `google_client_secret.json`, `.env`.
+**Не коммитить** `email.env`, `telegram.env`, `google_token.json`, `google_client_secret.json`, `.env`.
 
 ---
 
@@ -79,14 +81,16 @@ Legacy reference (не рабочий контур Секретаря): `/root/.
 ```bash
 YOUTUBE_CHANNEL_ID=UCPVLdujPGo8lADsUzuukOhA
 YOUTUBE_CHANNEL_TITLE=Quazar_Aya
+YOUTUBE_CHANNEL_IDS=UCPVLdujPGo8lADsUzuukOhA,UCTpUCMrMzeSMw50tGyEENlw
 ```
 
 Drop-in: `/etc/systemd/system/quazar-chat-direct.service.d/youtube-agent.conf`.
 
-Studio: https://studio.youtube.com/channel/UCPVLdujPGo8lADsUzuukOhA  
-Публично: **Quazar_Aya** https://www.youtube.com/@algonizm_aya
+Studio Aya: https://studio.youtube.com/channel/UCPVLdujPGo8lADsUzuukOhA  
+Публично: **Quazar_Aya** https://www.youtube.com/@algonizm_aya  
+Digital Republic: **QuazarDigitalRepublic** `UCTpUCMrMzeSMw50tGyEENlw` — Айя тоже смотрит (если токен видит канал).
 
-Legacy (не использовать): QuazarDigitalRepublic `UCTpUCMrMzeSMw50tGyEENlw`, QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw`.
+Legacy (не смотреть): QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw`.
 
 ### Метаданные роликов (title / description / tags)
 
@@ -195,13 +199,30 @@ Next step оператора: `IMAP_PASSWORD` — App Password аккаунта 
 
 ---
 
+## Telegram-канал
+
+Секретарь не держит токен бота. Связной читает `/var/lib/quazar/svyaznoy/telegram.env` (`TELEGRAM_BOT_TOKEN`, опционально `TELEGRAM_CHAT_ID` / `TELEGRAM_CHANNEL_ID`, опц. `TELEGRAM_PROXY`).
+
+Бот должен быть администратором канала, который дали Айе (приходят `channel_post`).
+
+```bash
+algonism-svyaznoy --cmd telegram-status
+algonism-svyaznoy --cmd telegram-updates --limit 12
+# отправка (нужен chat_id): algonism-svyaznoy --cmd telegram-send --channel -100… --text "…"
+```
+
+Цикл Секретаря (`quazar-chat-direct`) поллит `telegram-updates` каждые `QUAZAR_TELEGRAM_POLL_SEC` (45 с) и пишет новые посты в чат Айи. Без `telegram.env` наблюдение тихо пропускается.
+
+---
+
 ## Автономное наблюдение (Айя следит за ресурсами)
 
 Связной — **функция Айи** (единой сущности квазара), не отдельный агент. «Секретарь» и «связной» — имена функций Айи.
 
 Узел (`quazar-node`) автономно наблюдает ресурсы граждан через цикл `background_resource_watch` (`src/resources.rs`):
 - каждые `QUAZAR_RESOURCE_WATCH_SECS` (по умолчанию 300) перечисляет **доступные** ресурсы (`quazar_resources.status='active'` + **действующий паспорт** предоставившего гражданина);
-- диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending`, `email → --cmd mail-inbox`;
+- диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending` (все выданные каналы), `email → --cmd mail-inbox`, `telegram → --cmd telegram-updates`;
+- даже без строк в `quazar_resources` Айя смотрит каналы республики: YouTube (Quazar_Aya + QuazarDigitalRepublic, если токен видит), почту `algonizmail`, Telegram-канал из `svyaznoy/telegram.env`;
 - фиксирует `last_watch_at` / `watch_status` (`watched` / `watch_error` / `no_agent` / `no_watch`).
 
 Истёк паспорт гражданина — ресурс выпадает из наблюдения до продления. Ключи ресурсов граждан хранятся зашифрованно в БД у гражданина (`citizen_resources`), не в файловой системе связного; связной берёт их через `GET /resources/:id/key` (только Айя, гейт паспорта). Операционные ключи самого аккаунта республики (YouTube `algonizmail@gmail.com`) остаются в layout связного выше.
@@ -217,4 +238,6 @@ Next step оператора: `IMAP_PASSWORD` — App Password аккаунта 
 
 ### Диспетчеризация по каналам граждан
 
-`resources::available_youtube_resources` перечисляет каналы граждан (тип `youtube`, active + действующий паспорт) для диспетчеризации. Ключи каналов — в зашифрованном хранилище граждан (`citizen_resources`). Связной пока оперирует аккаунтом республики; поддержка per-channel (ключ/канал гражданина в вызове связного) — следующий шаг интеграции.
+`resources::available_youtube_resources` перечисляет каналы граждан (тип `youtube`, active + действующий паспорт). Связной `pending` / `usefulness` обходит **все** каналы, которые токен Айи видит: `YOUTUBE_CHANNEL_ID`, `YOUTUBE_CHANNEL_IDS`, `mine=true`, плюс Digital Republic `UCTpUCMrMzeSMw50tGyEENlw` если доступен. Legacy QuazarVS не смотрим.
+
+Telegram: `algonism-svyaznoy --cmd telegram-status|telegram-updates|telegram-send`. Секретарь (`quazar-chat-direct`) поллит YouTube, почту и Telegram в одном цикле.

@@ -12,15 +12,19 @@ Commands:
   --cmd status|comments|watchlist|sync-likes|pending|reply|scopes|help
   --cmd usefulness|resolve-handle
   --cmd mail-status|mail-inbox
+  --cmd telegram-status|telegram-updates|telegram-send
   --cmd reply --parent <topLevelCommentId> --text "..."
-  natural language for status/comments/pending/mail
+  --cmd pending [--channel UC…] [--bootstrap]
+  natural language for status/comments/pending/mail/telegram
 
 Env:
   HERMES_HOME / QUAZAR_YOUTUBE_HOME = /var/lib/quazar/youtube
   QUAZAR_SVYAZNOY_HOME = /var/lib/quazar/svyaznoy
   QUAZAR_SVYAZNOY_EMAIL_ENV = …/email.env
-  YOUTUBE_CHANNEL_ID / QUAZAR_YOUTUBE_CHANNEL_ID = target channel (UC…)
+  YOUTUBE_CHANNEL_ID / QUAZAR_YOUTUBE_CHANNEL_ID = primary channel (UC…)
+  YOUTUBE_CHANNEL_IDS / QUAZAR_YOUTUBE_CHANNEL_IDS = extra UC… ids (comma)
   YOUTUBE_CHANNEL_TITLE / QUAZAR_YOUTUBE_CHANNEL_TITLE = display name (optional)
+  Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 """
 from __future__ import annotations
 
@@ -78,6 +82,20 @@ GMAIL_READONLY = GMAIL_SCOPES[0]
 
 # Previous QuazarVS channel (suspended / legacy). Kept for docs only.
 LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
+# Channel given to Aiya (QuazarDigitalRepublic). Watched when the token can see it.
+DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
+TELEGRAM_ENV = Path(
+    os.environ.get(
+        "QUAZAR_SVYAZNOY_TELEGRAM_ENV",
+        str(SVYAZNOY_HOME / "telegram.env"),
+    )
+)
+TELEGRAM_STATE = Path(
+    os.environ.get(
+        "QUAZAR_SVYAZNOY_TELEGRAM_STATE",
+        str(SVYAZNOY_HOME / "telegram_bridge_state.json"),
+    )
+)
 
 
 def configured_channel_id() -> str:
@@ -86,6 +104,26 @@ def configured_channel_id() -> str:
         or os.environ.get("QUAZAR_YOUTUBE_CHANNEL_ID")
         or ""
     ).strip()
+
+
+def configured_channel_ids() -> list[str]:
+    """All YouTube channel ids Aiya was given (config), minus legacy."""
+    raw = (
+        os.environ.get("YOUTUBE_CHANNEL_IDS")
+        or os.environ.get("QUAZAR_YOUTUBE_CHANNEL_IDS")
+        or ""
+    )
+    ids: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        cid = part.strip()
+        if cid and cid != LEGACY_CHANNEL_ID and cid not in ids:
+            ids.append(cid)
+    one = configured_channel_id()
+    if one and one != LEGACY_CHANNEL_ID and one not in ids:
+        ids.insert(0, one)
+    if DIGITAL_REPUBLIC_CHANNEL_ID not in ids:
+        ids.append(DIGITAL_REPUBLIC_CHANNEL_ID)
+    return ids
 
 
 def configured_channel_title() -> str:
@@ -329,6 +367,91 @@ def resolve_channel(yt) -> dict:
         "source": "mine",
         "status": ch.get("status") or {},
     }
+
+
+def _channel_meta_from_item(ch: dict, source: str) -> dict | None:
+    cid = (ch.get("id") or "").strip()
+    if not cid or cid == LEGACY_CHANNEL_ID:
+        return None
+    uploads = (
+        (ch.get("contentDetails") or {})
+        .get("relatedPlaylists", {})
+        .get("uploads")
+    )
+    if not uploads:
+        return None
+    return {
+        "id": cid,
+        "title": (ch.get("snippet") or {}).get("title") or cid,
+        "uploadsPlaylistId": uploads,
+        "source": source,
+        "status": ch.get("status") or {},
+    }
+
+
+def fetch_channel_meta(yt, cid: str, source: str) -> dict | None:
+    from googleapiclient.errors import HttpError
+
+    cid = (cid or "").strip()
+    if not cid or cid == LEGACY_CHANNEL_ID:
+        return None
+    try:
+        resp = yt.channels().list(
+            part="snippet,contentDetails,status",
+            id=cid,
+        ).execute()
+    except HttpError:
+        return None
+    items = resp.get("items") or []
+    if not items:
+        return None
+    return _channel_meta_from_item(items[0], source)
+
+
+def list_watch_channels(yt) -> list[dict]:
+    """Every YouTube channel given to Aiya that this OAuth token can see."""
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(meta: dict | None) -> None:
+        if not meta:
+            return
+        cid = meta.get("id") or ""
+        if not cid or cid in seen or cid == LEGACY_CHANNEL_ID:
+            return
+        seen.add(cid)
+        out.append(meta)
+
+    for cid in configured_channel_ids():
+        add(fetch_channel_meta(yt, cid, "config"))
+    try:
+        resp = yt.channels().list(
+            part="snippet,contentDetails,status", mine=True
+        ).execute()
+        for ch in resp.get("items") or []:
+            add(_channel_meta_from_item(ch, "mine"))
+    except Exception:
+        pass
+    if not out:
+        add(resolve_channel(yt))
+    return out
+
+
+def channel_watch_state(st: dict, channel_id: str) -> dict:
+    """Per-channel seen/bootstrap; migrate v1 single-channel state once."""
+    chans = st.setdefault("channels", {})
+    slot = chans.setdefault(channel_id, {})
+    if (
+        not slot.get("seenCommentIds")
+        and (st.get("channelId") or "").strip() == channel_id
+    ):
+        slot["seenCommentIds"] = list(st.get("seenCommentIds") or [])
+        slot["repliedTo"] = dict(st.get("repliedTo") or {})
+        if st.get("bootstrappedAt"):
+            slot["bootstrappedAt"] = st.get("bootstrappedAt")
+    slot.setdefault("seenCommentIds", [])
+    slot.setdefault("repliedTo", {})
+    return slot
 
 
 def already_replied_by_us(yt, parent_id: str, my_channel_id: str) -> str | None:
@@ -779,97 +902,123 @@ def cmd_resolve_handle(handle: str) -> dict:
         return {"ok": False, "cmd": "resolve-handle", "error": classify_auth_error(e)}
 
 
+def _usefulness_for_channel(yt, ch: dict) -> tuple[list[dict], list[dict], int]:
+    """Scan one channel. Returns (items, skipped_videos, videos_scanned)."""
+    from googleapiclient.errors import HttpError
+
+    my_id = ch["id"]
+    vids, skipped = list_upload_videos(yt, ch["uploadsPlaylistId"])
+    items: list[dict] = []
+    for vid in vids:
+        page = None
+        try:
+            while True:
+                thr = (
+                    yt.commentThreads()
+                    .list(
+                        part="snippet",
+                        videoId=vid,
+                        maxResults=100,
+                        textFormat="plainText",
+                        order="time",
+                        pageToken=page,
+                    )
+                    .execute()
+                )
+                for t in thr.get("items") or []:
+                    sn_thr = t.get("snippet") or {}
+                    top = sn_thr["topLevelComment"]
+                    sn = top["snippet"]
+                    top_id = top["id"]
+                    aid = (sn.get("authorChannelId") or {}).get("value")
+                    we_own_top = aid == my_id
+                    text = (sn.get("textOriginal") or sn.get("textDisplay") or "")
+                    if aid and aid != my_id:
+                        useful, reason = comment_is_useful(text, reply_to_aiya=False)
+                        items.append(
+                            {
+                                "kind": "top",
+                                "commentId": top_id,
+                                "videoId": vid,
+                                "author": sn.get("authorDisplayName"),
+                                "authorChannelId": aid,
+                                "text": text,
+                                "publishedAt": sn.get("publishedAt"),
+                                "replyToAiya": False,
+                                "useful": useful,
+                                "reason": reason,
+                                "event": "YoutubeCommentPosted",
+                                "watchChannelId": my_id,
+                                "watchChannelTitle": ch.get("title"),
+                            }
+                        )
+                    total_replies = int(sn_thr.get("totalReplyCount") or 0)
+                    if total_replies <= 0 and not we_own_top:
+                        continue
+                    try:
+                        replies = list_replies_under(yt, top_id)
+                    except HttpError:
+                        continue
+                    for it in replies:
+                        rs = it.get("snippet") or {}
+                        rid = it.get("id")
+                        raid = (rs.get("authorChannelId") or {}).get("value")
+                        if not rid or not raid or raid == my_id:
+                            continue
+                        rtext = rs.get("textOriginal") or rs.get("textDisplay") or ""
+                        useful, reason = comment_is_useful(
+                            rtext, reply_to_aiya=we_own_top
+                        )
+                        items.append(
+                            {
+                                "kind": "thread_reply",
+                                "commentId": rid,
+                                "parentId": top_id,
+                                "videoId": vid,
+                                "author": rs.get("authorDisplayName"),
+                                "authorChannelId": raid,
+                                "text": rtext,
+                                "publishedAt": rs.get("publishedAt"),
+                                "replyToAiya": we_own_top,
+                                "useful": useful,
+                                "reason": reason,
+                                "event": "YoutubeCommentReplied",
+                                "watchChannelId": my_id,
+                                "watchChannelTitle": ch.get("title"),
+                            }
+                        )
+                page = thr.get("nextPageToken")
+                if not page:
+                    break
+        except HttpError as e:
+            if is_skippable_comments_error(e):
+                continue
+            raise
+    return items, skipped, len(vids)
+
+
 def cmd_usefulness() -> dict:
-    """Scan own videos: who commented / who replied to Aiya; usefulness flags."""
+    """Scan every watched channel: who commented / who replied to Aiya."""
     try:
         yt, _ = yt_build()
-        ch = resolve_channel(yt)
-        my_id = ch["id"]
-        vids, skipped = list_upload_videos(yt, ch["uploadsPlaylistId"])
+        channels = list_watch_channels(yt)
         items: list[dict] = []
-        from googleapiclient.errors import HttpError
-
-        for vid in vids:
-            page = None
-            try:
-                while True:
-                    thr = (
-                        yt.commentThreads()
-                        .list(
-                            part="snippet",
-                            videoId=vid,
-                            maxResults=100,
-                            textFormat="plainText",
-                            order="time",
-                            pageToken=page,
-                        )
-                        .execute()
-                    )
-                    for t in thr.get("items") or []:
-                        sn_thr = t.get("snippet") or {}
-                        top = sn_thr["topLevelComment"]
-                        sn = top["snippet"]
-                        top_id = top["id"]
-                        aid = (sn.get("authorChannelId") or {}).get("value")
-                        we_own_top = aid == my_id
-                        text = (sn.get("textOriginal") or sn.get("textDisplay") or "")
-                        if aid and aid != my_id:
-                            useful, reason = comment_is_useful(text, reply_to_aiya=False)
-                            items.append(
-                                {
-                                    "kind": "top",
-                                    "commentId": top_id,
-                                    "videoId": vid,
-                                    "author": sn.get("authorDisplayName"),
-                                    "authorChannelId": aid,
-                                    "text": text,
-                                    "publishedAt": sn.get("publishedAt"),
-                                    "replyToAiya": False,
-                                    "useful": useful,
-                                    "reason": reason,
-                                    "event": "YoutubeCommentPosted",
-                                }
-                            )
-                        total_replies = int(sn_thr.get("totalReplyCount") or 0)
-                        if total_replies <= 0 and not we_own_top:
-                            continue
-                        try:
-                            replies = list_replies_under(yt, top_id)
-                        except HttpError:
-                            continue
-                        for it in replies:
-                            rs = it.get("snippet") or {}
-                            rid = it.get("id")
-                            raid = (rs.get("authorChannelId") or {}).get("value")
-                            if not rid or not raid or raid == my_id:
-                                continue
-                            rtext = rs.get("textOriginal") or rs.get("textDisplay") or ""
-                            useful, reason = comment_is_useful(
-                                rtext, reply_to_aiya=we_own_top
-                            )
-                            items.append(
-                                {
-                                    "kind": "thread_reply",
-                                    "commentId": rid,
-                                    "parentId": top_id,
-                                    "videoId": vid,
-                                    "author": rs.get("authorDisplayName"),
-                                    "authorChannelId": raid,
-                                    "text": rtext,
-                                    "publishedAt": rs.get("publishedAt"),
-                                    "replyToAiya": we_own_top,
-                                    "useful": useful,
-                                    "reason": reason,
-                                    "event": "YoutubeCommentReplied",
-                                }
-                            )
-                    page = thr.get("nextPageToken")
-                    if not page:
-                        break
-            except HttpError as e:
-                if is_skippable_comments_error(e):
-                    continue
-                raise
+        skipped: list[dict] = []
+        videos = 0
+        watched: list[dict] = []
+        for ch in channels:
+            ch_items, ch_skip, nvid = _usefulness_for_channel(yt, ch)
+            items.extend(ch_items)
+            skipped.extend(ch_skip)
+            videos += nvid
+            watched.append(
+                {
+                    "id": ch["id"],
+                    "title": ch.get("title"),
+                    "videos": nvid,
+                    "events": len(ch_items),
+                }
+            )
         useful_n = sum(1 for x in items if x.get("useful"))
         to_aiya = [x for x in items if x.get("replyToAiya")]
         authors = sorted(
@@ -879,12 +1028,14 @@ def cmd_usefulness() -> dict:
                 if x.get("useful") and x.get("authorChannelId")
             }
         )
+        titles = ", ".join(c.get("title") or c["id"] for c in channels) or "—"
         return {
             "ok": True,
             "cmd": "usefulness",
-            "channelId": my_id,
-            "channel": ch.get("title"),
-            "videosScanned": len(vids),
+            "channels": watched,
+            "channelId": channels[0]["id"] if channels else None,
+            "channel": titles,
+            "videosScanned": videos,
             "skipped": skipped,
             "count": len(items),
             "usefulCount": useful_n,
@@ -892,80 +1043,98 @@ def cmd_usefulness() -> dict:
             "usefulAuthorChannelIds": authors,
             "items": items[:80],
             "reply": (
-                f"Полезность на {ch.get('title')}: видео={len(vids)}, "
+                f"Полезность на {titles}: каналов={len(channels)}, видео={videos}, "
                 f"событий={len(items)}, полезных={useful_n}, "
                 f"ответов Айе={len(to_aiya)}."
-                + (
-                    " На канале ещё нет роликов — комментарии появятся после первого видео."
-                    if not vids
-                    else ""
-                )
             ),
         }
     except Exception as e:
         return {"ok": False, "cmd": "usefulness", "error": classify_auth_error(e)}
 
 
-def cmd_pending(bootstrap: bool = False) -> dict:
+def cmd_pending(bootstrap: bool = False, channel_id: str = "") -> dict:
     try:
         yt, _creds = yt_build()
-        ch = resolve_channel(yt)
-        my_id = ch["id"]
+        channels = list_watch_channels(yt)
+        want = (channel_id or "").strip()
+        if want:
+            channels = [c for c in channels if c["id"] == want]
+            if not channels:
+                meta = fetch_channel_meta(yt, want, "cli")
+                if meta:
+                    channels = [meta]
+                else:
+                    return {
+                        "ok": False,
+                        "cmd": "pending",
+                        "error": f"канал {want} недоступен этому OAuth",
+                    }
         st = load_state()
-        switched = maybe_reset_state_for_channel(st, my_id)
-        if switched:
-            save_state(st)
-
-        if bootstrap or not st.get("bootstrappedAt") or switched:
-            seen_n, skipped = bootstrap_seen(yt, ch["uploadsPlaylistId"], st)
-            save_state(st)
-            skip_n = len(skipped)
-            skip_note = f", пропущено видео: {skip_n}" if skip_n else ""
-            return {
-                "ok": True,
-                "cmd": "pending",
-                "action": "bootstrap",
-                "seen": seen_n,
-                "pending": [],
-                "skipped": skipped,
-                "skippedCount": skip_n,
-                "channel": ch["title"],
-                "channelId": my_id,
-                "channelSource": ch["source"],
-                "channelSwitched": switched,
-                "reply": (
-                    f"Алгонизм-связной: bootstrap канала **{ch['title']}** "
-                    f"(`{my_id}`), отмечено {seen_n} комментов/ответов"
-                    f"{skip_note}."
-                ),
-            }
-
-        pending, skipped = collect_pending(yt, my_id, ch["uploadsPlaylistId"], st)
-        inbox_paths = []
-        for p in pending:
-            seen = set(st.get("seenCommentIds") or [])
-            seen.add(p["commentId"])
-            st["seenCommentIds"] = sorted(seen)
-            inbox_paths.append(write_inbox(p))
+        all_pending: list[dict] = []
+        skipped_all: list[dict] = []
+        inbox_paths: list[str] = []
+        watched: list[dict] = []
+        bootstrapped_n = 0
+        for ch in channels:
+            slot = channel_watch_state(st, ch["id"])
+            need_boot = bootstrap or not slot.get("bootstrappedAt")
+            if need_boot:
+                seen_n, skipped = bootstrap_seen(yt, ch["uploadsPlaylistId"], slot)
+                slot["bootstrappedAt"] = now_iso()
+                slot["title"] = ch.get("title")
+                skipped_all.extend(skipped)
+                bootstrapped_n += 1
+                watched.append(
+                    {
+                        "id": ch["id"],
+                        "title": ch.get("title"),
+                        "action": "bootstrap",
+                        "seen": seen_n,
+                        "pending": 0,
+                    }
+                )
+                continue
+            pending, skipped = collect_pending(
+                yt, ch["id"], ch["uploadsPlaylistId"], slot
+            )
+            for p in pending:
+                p["watchChannelId"] = ch["id"]
+                p["watchChannelTitle"] = ch.get("title")
+                seen = set(slot.get("seenCommentIds") or [])
+                seen.add(p["commentId"])
+                slot["seenCommentIds"] = sorted(seen)
+                inbox_paths.append(write_inbox(p))
+            all_pending.extend(pending)
+            skipped_all.extend(skipped)
+            watched.append(
+                {
+                    "id": ch["id"],
+                    "title": ch.get("title"),
+                    "action": "poll",
+                    "pending": len(pending),
+                }
+            )
         save_state(st)
-        skip_n = len(skipped)
+        titles = ", ".join(c.get("title") or c["id"] for c in channels) or "—"
+        reply = (
+            f"Алгонизм-связной [{titles}]: новых событий — **{len(all_pending)}**"
+            f" (каналов={len(channels)}, bootstrap={bootstrapped_n})."
+            if all_pending or bootstrapped_n
+            else f"Алгонизм-связной [{titles}]: новых комментариев нет."
+        )
         return {
             "ok": True,
             "cmd": "pending",
-            "channel": ch["title"],
-            "channelId": my_id,
-            "channelSource": ch["source"],
-            "pending": pending,
-            "count": len(pending),
-            "skipped": skipped,
-            "skippedCount": skip_n,
+            "action": "bootstrap" if bootstrapped_n and not all_pending else "poll",
+            "channels": watched,
+            "channel": titles,
+            "channelId": channels[0]["id"] if channels else None,
+            "pending": all_pending,
+            "count": len(all_pending),
+            "skipped": skipped_all,
+            "skippedCount": len(skipped_all),
             "inbox": inbox_paths,
-            "reply": (
-                f"Алгонизм-связной [{ch['title']}]: новых событий для Секретаря — "
-                f"**{len(pending)}**."
-                if pending
-                else f"Алгонизм-связной [{ch['title']}]: новых комментариев нет."
-            ),
+            "reply": reply,
         }
     except Exception as e:
         return {
@@ -1328,6 +1497,270 @@ def cmd_mail_inbox(limit: int = 5) -> dict:
     }
 
 
+def load_telegram_cfg() -> dict[str, str]:
+    cfg = _parse_dotenv(TELEGRAM_ENV)
+    token = (
+        os.environ.get("TELEGRAM_BOT_TOKEN")
+        or cfg.get("TELEGRAM_BOT_TOKEN")
+        or ""
+    ).strip()
+    chat = (
+        os.environ.get("TELEGRAM_CHANNEL_ID")
+        or os.environ.get("TELEGRAM_CHAT_ID")
+        or cfg.get("TELEGRAM_CHANNEL_ID")
+        or cfg.get("TELEGRAM_CHAT_ID")
+        or ""
+    ).strip()
+    proxy = (
+        os.environ.get("TELEGRAM_PROXY")
+        or cfg.get("TELEGRAM_PROXY")
+        or ""
+    ).strip()
+    return {"token": token, "chat": chat, "proxy": proxy}
+
+
+def load_telegram_state() -> dict:
+    if TELEGRAM_STATE.exists():
+        try:
+            return json.loads(TELEGRAM_STATE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"version": 1, "offset": 0, "seenIds": []}
+
+
+def save_telegram_state(st: dict) -> None:
+    st["updatedAt"] = now_iso()
+    TELEGRAM_STATE.parent.mkdir(parents=True, exist_ok=True)
+    TELEGRAM_STATE.write_text(
+        json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def telegram_api(method: str, params: dict[str, str] | None = None) -> dict:
+    cfg = load_telegram_cfg()
+    token = cfg["token"]
+    if not token:
+        raise RuntimeError(
+            "telegram not configured (svyaznoy/telegram.env TELEGRAM_BOT_TOKEN)"
+        )
+    from urllib.parse import urlencode
+    from urllib.request import Request, urlopen
+
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    encoded = urlencode(params or {}).encode("utf-8")
+    proxy = cfg["proxy"]
+    if proxy:
+        import subprocess
+
+        r = subprocess.run(
+            [
+                "curl",
+                "-fsS",
+                "--max-time",
+                "20",
+                "-x",
+                proxy,
+                "-X",
+                "POST",
+                "-d",
+                encoded.decode("utf-8"),
+                url,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "telegram curl failed")[:300])
+        raw = r.stdout
+    else:
+        req = Request(
+            url,
+            data=encoded,
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        with urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    data = json.loads(raw)
+    if not data.get("ok"):
+        raise RuntimeError(str(data.get("description") or "telegram API error")[:300])
+    return data
+
+
+def _tg_chat_id(obj: dict) -> str:
+    chat = obj.get("chat") or {}
+    if chat.get("id") is not None:
+        return str(chat.get("id"))
+    return str(chat.get("username") or "")
+
+
+def _tg_matches(chat_filter: str, chat_id: str, username: str) -> bool:
+    if not chat_filter:
+        return True
+    want = chat_filter.lstrip("@").lower()
+    if chat_id.lstrip("-") == want.lstrip("-"):
+        return True
+    if username.lower() == want:
+        return True
+    if chat_id.lower() == chat_filter.lower():
+        return True
+    return False
+
+
+def cmd_telegram_status() -> dict:
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": True,
+            "cmd": "telegram-status",
+            "configured": False,
+            "path": str(TELEGRAM_ENV),
+            "reply": (
+                "Telegram связного не настроен. Положите TELEGRAM_BOT_TOKEN "
+                f"в {TELEGRAM_ENV} (канал, который дали Айе)."
+            ),
+        }
+    try:
+        me = telegram_api("getMe").get("result") or {}
+        return {
+            "ok": True,
+            "cmd": "telegram-status",
+            "configured": True,
+            "bot": me.get("username"),
+            "botId": me.get("id"),
+            "chatFilter": cfg["chat"] or None,
+            "proxy": bool(cfg["proxy"]),
+            "reply": (
+                f"Telegram связного: бот @{me.get('username') or '—'}; "
+                f"фильтр чата/канала={cfg['chat'] or 'все, куда бот добавлен'}."
+            ),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "cmd": "telegram-status",
+            "configured": True,
+            "error": str(e)[:300],
+        }
+
+
+def cmd_telegram_updates(limit: int = 20) -> dict:
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": True,
+            "cmd": "telegram-updates",
+            "configured": False,
+            "updates": [],
+            "count": 0,
+            "reply": "Telegram не настроен — пропускаю наблюдение канала.",
+        }
+    st = load_telegram_state()
+    offset = int(st.get("offset") or 0)
+    try:
+        payload = telegram_api(
+            "getUpdates",
+            {
+                "offset": str(offset),
+                "timeout": "0",
+                "allowed_updates": json.dumps(
+                    ["message", "channel_post", "edited_channel_post"]
+                ),
+            },
+        )
+    except Exception as e:
+        return {"ok": False, "cmd": "telegram-updates", "error": str(e)[:300]}
+    raw = payload.get("result") or []
+    if not isinstance(raw, list):
+        raw = []
+    updates: list[dict] = []
+    max_id = offset
+    chat_filter = cfg["chat"]
+    for upd in raw:
+        if not isinstance(upd, dict):
+            continue
+        uid = int(upd.get("update_id") or 0)
+        if uid >= max_id:
+            max_id = uid + 1
+        post = upd.get("channel_post") or upd.get("edited_channel_post") or upd.get("message")
+        if not isinstance(post, dict):
+            continue
+        chat = post.get("chat") or {}
+        chat_id = _tg_chat_id(post)
+        username = str(chat.get("username") or "")
+        if not _tg_matches(chat_filter, chat_id, username):
+            continue
+        text = (post.get("text") or post.get("caption") or "").strip()
+        kind = "channel_post" if upd.get("channel_post") or upd.get("edited_channel_post") else "message"
+        updates.append(
+            {
+                "updateId": uid,
+                "kind": kind,
+                "chatId": chat_id,
+                "chatTitle": chat.get("title") or chat.get("username") or chat_id,
+                "from": ((post.get("from") or {}).get("username")
+                         or (post.get("from") or {}).get("first_name")
+                         or ""),
+                "text": text,
+                "date": post.get("date"),
+                "messageId": post.get("message_id"),
+            }
+        )
+        if len(updates) >= max(1, min(limit, 50)):
+            break
+    st["offset"] = max_id
+    save_telegram_state(st)
+    titles = ", ".join(sorted({u.get("chatTitle") or "" for u in updates if u.get("chatTitle")}))
+    return {
+        "ok": True,
+        "cmd": "telegram-updates",
+        "configured": True,
+        "updates": updates,
+        "count": len(updates),
+        "offset": max_id,
+        "reply": (
+            f"Telegram: новых сообщений/постов — **{len(updates)}**"
+            + (f" ({titles})" if titles else "")
+            + "."
+            if updates
+            else "Telegram: новых постов нет."
+        ),
+    }
+
+
+def cmd_telegram_send(text: str, chat_id: str = "") -> dict:
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": False,
+            "cmd": "telegram-send",
+            "error": "telegram not configured (svyaznoy/telegram.env)",
+        }
+    chat = (chat_id or cfg["chat"]).strip()
+    body = (text or "").strip()
+    if not chat:
+        return {
+            "ok": False,
+            "cmd": "telegram-send",
+            "error": "нужен TELEGRAM_CHAT_ID / --channel",
+        }
+    if not body:
+        return {"ok": False, "cmd": "telegram-send", "error": "пустой текст"}
+    try:
+        telegram_api("sendMessage", {"chat_id": chat, "text": body[:3500]})
+        return {
+            "ok": True,
+            "cmd": "telegram-send",
+            "chatId": chat,
+            "reply": f"Telegram: отправлено в {chat}.",
+        }
+    except Exception as e:
+        return {"ok": False, "cmd": "telegram-send", "error": str(e)[:300]}
+
+
 def detect_cmd(text: str) -> str:
     low = (text or "").lower().replace("ё", "е")
     if any(
@@ -1343,6 +1776,10 @@ def detect_cmd(text: str) -> str:
         )
     ):
         return "google-account"
+    if any(k in low for k in ("телеграм", "telegram", "тг канал", "tg канал")):
+        if any(k in low for k in ("статус", "status", "бот")):
+            return "telegram-status"
+        return "telegram-updates"
     if any(
         k in low
         for k in (
@@ -1405,8 +1842,9 @@ def format_reply(cmd: str, data: dict) -> str:
         return (
             "Алгонизм-связной (algonism-svyaznoy; legacy: quazar-youtube-agent / "
             "algonism-youtube): сначала Google-аккаунт (`google-account`), затем YouTube — "
-            "status, comments, pending, usefulness, reply, scopes, watchlist, sync-likes. "
-            "Почта — mail-status, mail-inbox. "
+            "status, comments, pending (все выданные каналы), usefulness, reply, scopes, "
+            "watchlist, sync-likes. Почта — mail-status, mail-inbox. "
+            "Telegram — telegram-status, telegram-updates, telegram-send. "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
@@ -1416,7 +1854,7 @@ def format_reply(cmd: str, data: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="algonism-svyaznoy",
-        description="Алгонизм-связной — внешние каналы (YouTube + mail stub); "
+        description="Алгонизм-связной — внешние каналы (YouTube + mail + Telegram); "
         "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее.",
     )
     ap.add_argument("text", nargs="*")
@@ -1435,11 +1873,15 @@ def main() -> int:
             "auto-reply-dry",
             "mail-status",
             "mail-inbox",
+            "telegram-status",
+            "telegram-updates",
+            "telegram-send",
             "usefulness",
             "resolve-handle",
         ],
     )
     ap.add_argument("--handle", default="")
+    ap.add_argument("--channel", default="")
     ap.add_argument("--parent", default="")
     ap.add_argument("--text", dest="reply_text", default="")
     ap.add_argument("--source-comment", default="")
@@ -1457,13 +1899,19 @@ def main() -> int:
     elif cmd == "scopes":
         data = cmd_scopes()
     elif cmd == "pending":
-        data = cmd_pending(bootstrap=args.bootstrap)
+        data = cmd_pending(bootstrap=args.bootstrap, channel_id=args.channel)
     elif cmd == "reply":
         data = cmd_reply(args.parent, args.reply_text, args.source_comment or None)
     elif cmd == "mail-status":
         data = cmd_mail_status()
     elif cmd == "mail-inbox":
         data = cmd_mail_inbox(limit=args.limit)
+    elif cmd == "telegram-status":
+        data = cmd_telegram_status()
+    elif cmd == "telegram-updates":
+        data = cmd_telegram_updates(limit=args.limit)
+    elif cmd == "telegram-send":
+        data = cmd_telegram_send(args.reply_text, args.channel)
     elif cmd == "usefulness":
         data = cmd_usefulness()
     elif cmd == "resolve-handle":

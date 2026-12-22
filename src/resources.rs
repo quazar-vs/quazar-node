@@ -435,6 +435,7 @@ async fn dispatch_watch(resource_type: &str) -> String {
     let cmd = match resource_type {
         "youtube" => "pending",
         "email" => "mail-inbox",
+        "telegram" => "telegram-updates",
         _ => return "no_watch".to_string(),
     };
     let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")
@@ -460,8 +461,18 @@ pub async fn background_resource_watch(state: Arc<AppState>) {
         .unwrap_or(300);
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        // Republic channels given to Aiya — always, even if quazar_resources is empty.
+        let yt = dispatch_watch("youtube").await;
+        let mail = dispatch_watch("email").await;
+        let tg = dispatch_watch("telegram").await;
+        tracing::info!(youtube = %yt, email = %mail, telegram = %tg, "Aiya watched given channels");
         for (id, rtype, _contributor) in available_resources(&state.db).await {
-            let status = dispatch_watch(&rtype).await;
+            let status = match rtype.as_str() {
+                "youtube" => yt.clone(),
+                "email" => mail.clone(),
+                "telegram" => tg.clone(),
+                _ => dispatch_watch(&rtype).await,
+            };
             mark_watched(&state.db, &id, &status).await;
         }
         // Brain ↔ watcher: answer pending comments (memory → external brain → learn),
