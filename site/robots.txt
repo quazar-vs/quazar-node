@@ -1,4 +1,18 @@
 User-agent: *
 Allow: /
+Disallow: /api/
+Disallow: /auth/
+Disallow: /status
+Disallow: /health
+Disallow: /chat/
+
+User-agent: Yandex
+Allow: /
+Disallow: /api/
+Disallow: /auth/
+Disallow: /status
+Disallow: /health
+Disallow: /chat/
+Host: quazar.website
 
 Sitemap: https://quazar.website/sitemap.xml
