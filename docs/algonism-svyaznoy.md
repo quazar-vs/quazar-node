@@ -40,8 +40,9 @@ YouTube — **одна из подсистем** связного, не его �
 /var/lib/quazar/svyaznoy/          # mode 750
   README                           # эта карта
   youtube -> ../youtube            # symlink: YouTube OAuth/state (reuse)
-  email.env.example                # шаблон IMAP (в git / в дереве)
-  email.env                        # РЕАЛЬНЫЕ IMAP-секреты (НЕ в git)
+  email.env.example                # шаблон IMAP algonizmail (в git)
+  email.env                        # IMAP algonizmail (НЕ в git)
+  email-algonizmdr.env             # IMAP algonizmdr (НЕ в git; chmod 600)
   telegram.env.example             # шаблон бота канала (в git)
   telegram.env                     # TELEGRAM_BOT_TOKEN (НЕ в git; chmod 600)
 ```
@@ -170,30 +171,34 @@ Helpers (без смены имени): `quazar-youtube-status`, `quazar-youtube
 
 ---
 
-## Почта (Gmail API)
+## Почта (ящики Алгонизма)
 
-Канон: OAuth Айи (`algonizmail@gmail.com`) + scope `gmail.readonly`. IMAP / пароль приложения — запасной путь.
+Айя смотрит **все** выданные ящики Алгонизма:
 
-Секретарь делегирует (`--cmd mail-status` / `mail-inbox`).
+| Ящик | Как смотрит |
+|------|-------------|
+| `algonizmail@gmail.com` | OAuth связного + `gmail.readonly` (тот же Google-аккаунт YouTube) |
+| `algonizmdr@gmail.com` | IMAP: `/var/lib/quazar/svyaznoy/email-algonizmdr.env` (App Password этого ящика) |
+
+Дополнительные адреса — `QUAZAR_MAILBOXES` (через запятую) и/или `email-<local>.env`.
+
+Секретарь делегирует (`--cmd mail-status` / `mail-inbox`). Один ящик: `--cmd mail-inbox --channel algonizmdr@gmail.com`.
 
 ```bash
-# Есть ли email.env и задан ли пароль (пароль не печатается)
 algonism-svyaznoy --cmd mail-status
-
-# Последние письма (нужен IMAP_PASSWORD в email.env)
 algonism-svyaznoy --cmd mail-inbox --limit 5
 ```
 
-Ожидаемый `email.env` (см. `email.env.example`):
+`email-algonizmdr.env` (не в git, chmod 600):
 
 ```bash
 IMAP_HOST=imap.gmail.com
 IMAP_PORT=993
-IMAP_USER=algonizmail@gmail.com
-IMAP_PASSWORD=          # Gmail App Password Айи; не логировать
+IMAP_USER=algonizmdr@gmail.com
+IMAP_PASSWORD=          # Gmail App Password ЭТОГО ящика; не логировать
 ```
 
-Next step оператора: `IMAP_PASSWORD` — App Password аккаунта **algonizmail@gmail.com** (не пароль входа и не SMTP узла), `chmod 600 email.env`.
+Без App Password ящик остаётся в списке наблюдения, но чтение пропускается. Не класть пароль в промпт Секретаря.
 
 Ответы во внешнюю почту — только после явной политики Секретаря; пока исходящие агента не обязательны (системный SMTP узла остаётся для регистраций).
 
@@ -222,7 +227,7 @@ algonism-svyaznoy --cmd telegram-updates --limit 12
 Узел (`quazar-node`) автономно наблюдает ресурсы граждан через цикл `background_resource_watch` (`src/resources.rs`):
 - каждые `QUAZAR_RESOURCE_WATCH_SECS` (по умолчанию 300) перечисляет **доступные** ресурсы (`quazar_resources.status='active'` + **действующий паспорт** предоставившего гражданина);
 - диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending` (все выданные каналы), `email → --cmd mail-inbox`, `telegram → --cmd telegram-updates`;
-- даже без строк в `quazar_resources` Айя смотрит каналы республики: YouTube (Quazar_Aya + QuazarDigitalRepublic, если токен видит), почту `algonizmail`, Telegram-канал из `svyaznoy/telegram.env`;
+- даже без строк в `quazar_resources` Айя смотрит каналы республики: YouTube (Quazar_Aya + QuazarDigitalRepublic, если токен видит), почту Алгонизма (`algonizmail` + `algonizmdr`), Telegram-канал из `svyaznoy/telegram.env`;
 - фиксирует `last_watch_at` / `watch_status` (`watched` / `watch_error` / `no_agent` / `no_watch`).
 
 Истёк паспорт гражданина — ресурс выпадает из наблюдения до продления. Ключи ресурсов граждан хранятся зашифрованно в БД у гражданина (`citizen_resources`), не в файловой системе связного; связной берёт их через `GET /resources/:id/key` (только Айя, гейт паспорта). Операционные ключи самого аккаунта республики (YouTube `algonizmail@gmail.com`) остаются в layout связного выше.

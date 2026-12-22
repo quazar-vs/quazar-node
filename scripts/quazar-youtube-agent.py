@@ -24,6 +24,8 @@ Env:
   YOUTUBE_CHANNEL_ID / QUAZAR_YOUTUBE_CHANNEL_ID = primary channel (UC…)
   YOUTUBE_CHANNEL_IDS / QUAZAR_YOUTUBE_CHANNEL_IDS = extra UC… ids (comma)
   YOUTUBE_CHANNEL_TITLE / QUAZAR_YOUTUBE_CHANNEL_TITLE = display name (optional)
+  QUAZAR_MAILBOXES = extra inboxes (comma); always watches algonizmail + algonizmdr
+  extra IMAP: svyaznoy/email-<local>.env (e.g. email-algonizmdr.env)
   Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 """
 from __future__ import annotations
@@ -31,6 +33,7 @@ from __future__ import annotations
 import argparse
 import email
 import email.header
+import hashlib
 import imaplib
 import json
 import os
@@ -84,6 +87,10 @@ GMAIL_READONLY = GMAIL_SCOPES[0]
 LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
 # Channel given to Aiya (QuazarDigitalRepublic). Watched when the token can see it.
 DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
+ALGONISM_MAILBOXES = (
+    "algonizmail@gmail.com",
+    "algonizmdr@gmail.com",
+)
 TELEGRAM_ENV = Path(
     os.environ.get(
         "QUAZAR_SVYAZNOY_TELEGRAM_ENV",
@@ -1210,14 +1217,68 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return out_map
 
 
-def load_email_cfg() -> dict[str, str]:
-    cfg = _parse_dotenv(EMAIL_ENV)
+def configured_mailboxes() -> list[str]:
+    """Algonism inboxes Aiya was given, plus QUAZAR_MAILBOXES extras."""
+    raw = os.environ.get("QUAZAR_MAILBOXES") or os.environ.get("MAIL_INBOXES") or ""
+    out: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        addr = part.strip().lower()
+        if addr and "@" in addr and addr not in out:
+            out.append(addr)
+    for addr in ALGONISM_MAILBOXES:
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
+def mailbox_env_path(addr: str) -> Path:
+    local = (addr.split("@")[0] or "").lower()
+    extra = SVYAZNOY_HOME / f"email-{local}.env"
+    if extra.is_file():
+        return extra
+    if EMAIL_ENV.is_file():
+        cfg = load_email_cfg(EMAIL_ENV)
+        if (cfg.get("user") or "").strip().lower() == addr:
+            return EMAIL_ENV
+    return extra
+
+
+def load_email_cfg(path: Path | None = None) -> dict[str, str]:
+    cfg = _parse_dotenv(path or EMAIL_ENV)
     return {
         "host": (cfg.get("IMAP_HOST") or "imap.gmail.com").strip(),
         "port": (cfg.get("IMAP_PORT") or "993").strip(),
         "user": (cfg.get("IMAP_USER") or "").strip(),
         "password": (cfg.get("IMAP_PASSWORD") or "").strip(),
+        "path": str(path or EMAIL_ENV),
     }
+
+
+_oauth_email_cache: str | None = None
+
+
+def oauth_gmail_address() -> str:
+    global _oauth_email_cache
+    if _oauth_email_cache is not None:
+        return _oauth_email_cache
+    try:
+        creds = google_creds()
+        token = creds.token
+        if not token:
+            _oauth_email_cache = ""
+            return ""
+        from urllib.request import Request as UrlRequest, urlopen
+
+        req = UrlRequest(
+            "https://www.googleapis.com/oauth2/v2/userinfo",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urlopen(req, timeout=20) as resp:
+            info = json.loads(resp.read().decode())
+        _oauth_email_cache = (info.get("email") or "").strip().lower()
+    except Exception:
+        _oauth_email_cache = ""
+    return _oauth_email_cache or ""
 
 
 def _decode_mime_header(value: str | None) -> str:
@@ -1242,42 +1303,70 @@ def _gmail_scope_ok() -> tuple[bool, list[str]]:
     return GMAIL_READONLY in have, have
 
 
+def _mailbox_transport(addr: str) -> dict:
+    """How this Algonism inbox is reached. Never includes secrets."""
+    addr = (addr or "").strip().lower()
+    gmail_ok, _ = _gmail_scope_ok()
+    oauth = oauth_gmail_address() if gmail_ok else ""
+    env_path = mailbox_env_path(addr)
+    cfg = load_email_cfg(env_path) if env_path.is_file() else {}
+    imap_user = (cfg.get("user") or "").strip().lower()
+    imap_pw = bool(cfg.get("password"))
+    imap_matches = imap_pw and (imap_user == addr or (not imap_user and env_path != EMAIL_ENV))
+    if gmail_ok and oauth == addr:
+        return {
+            "mailbox": addr,
+            "transport": "gmail-api",
+            "ready": True,
+            "path": str(TOKEN),
+            "passwordSet": False,
+        }
+    if imap_matches or (imap_pw and imap_user == addr):
+        return {
+            "mailbox": addr,
+            "transport": "imap",
+            "ready": True,
+            "path": str(env_path),
+            "passwordSet": True,
+        }
+    return {
+        "mailbox": addr,
+        "transport": None,
+        "ready": False,
+        "path": str(env_path),
+        "passwordSet": imap_pw and imap_user == addr,
+        "hint": (
+            f"Положите IMAP_PASSWORD в {env_path.name} "
+            "(Gmail App Password этого ящика)."
+        ),
+    }
+
+
 def cmd_mail_status() -> dict:
-    """Gmail OAuth preferred; IMAP app-password is fallback."""
+    """Gmail OAuth for the logged-in account; IMAP per extra Algonism mailbox."""
     example = SVYAZNOY_HOME / "email.env.example"
     gmail_ok, scopes = _gmail_scope_ok()
-    cfg = load_email_cfg() if EMAIL_ENV.is_file() else {}
-    has_pw = bool(cfg.get("password"))
-    imap_user = (cfg.get("user") or "").strip()
-    imap_ready = has_pw and bool(imap_user)
-    transport = "gmail-api" if gmail_ok else ("imap" if imap_ready else None)
-    ready = bool(transport)
-    hint = (
-        "Почта через Gmail API (OAuth gmail.readonly). IMAP не нужен."
-        if gmail_ok
-        else (
-            "Готово к IMAP `--cmd mail-inbox`."
-            if imap_ready
-            else "Нужен OAuth с gmail.readonly (или IMAP_PASSWORD в email.env)."
-        )
-    )
+    boxes = [_mailbox_transport(a) for a in configured_mailboxes()]
+    ready_n = sum(1 for b in boxes if b.get("ready"))
+    lines = []
+    for b in boxes:
+        tr = b.get("transport") or "нет"
+        mark = "смотрит" if b.get("ready") else "нет доступа"
+        extra = b.get("hint") or ""
+        lines.append(f"- {b['mailbox']}: {mark} ({tr}){(' — ' + extra) if extra else ''}")
     return {
         "ok": True,
         "cmd": "mail-status",
-        "configured": ready,
-        "transport": transport,
+        "configured": ready_n > 0,
         "gmailOauth": gmail_ok,
+        "oauthEmail": oauth_gmail_address() if gmail_ok else None,
+        "mailboxes": boxes,
         "path": str(EMAIL_ENV),
-        "imapHost": cfg.get("host") or "imap.gmail.com",
-        "imapPort": cfg.get("port") or "993",
-        "imapUser": imap_user or "algonizmail@gmail.com",
-        "passwordSet": has_pw,
         "scopes": scopes,
         "example": str(example) if example.is_file() else None,
         "reply": (
-            f"Почта связного: transport={transport or 'нет'}; "
-            f"gmail_oauth={gmail_ok}; imap_user={imap_user or 'algonizmail@gmail.com'}; "
-            f"imap_password={'задан' if has_pw else 'нет'}. {hint}"
+            f"Почта связного: ящиков={len(boxes)}, смотрит={ready_n}.\n"
+            + "\n".join(lines)
         ),
     }
 
@@ -1327,20 +1416,38 @@ def _gmail_list(service, query: str, limit: int) -> list[dict]:
     return out_msgs
 
 
-def cmd_mail_inbox_gmail(limit: int) -> dict:
+def _tag_mailbox(messages: list[dict], mailbox: str) -> list[dict]:
+    out: list[dict] = []
+    for m in messages:
+        item = dict(m)
+        item["mailbox"] = mailbox
+        mid = str(item.get("id") or "")
+        if mid and not mid.startswith(mailbox + ":"):
+            item["id"] = f"{mailbox}:{mid}"
+        elif not mid:
+            raw = f"{mailbox}|{item.get('date')}|{item.get('from')}|{item.get('subject')}"
+            item["id"] = mailbox + ":" + hashlib.sha256(raw.encode()).hexdigest()[:16]
+        out.append(item)
+    return out
+
+
+def cmd_mail_inbox_gmail(limit: int, mailbox: str) -> dict:
     from googleapiclient.discovery import build
     from googleapiclient.errors import HttpError
 
     creds = google_creds()
     gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
     try:
-        messages = _gmail_list(gmail, "", limit)
-        invites = _gmail_list(
-            gmail,
-            "from:(noreply@youtube.com OR no-reply@youtube.com) "
-            "(invite OR invitation OR приглаш OR editor OR manager "
-            "OR permission OR доступ OR channel)",
-            min(limit, 10),
+        messages = _tag_mailbox(_gmail_list(gmail, "", limit), mailbox)
+        invites = _tag_mailbox(
+            _gmail_list(
+                gmail,
+                "from:(noreply@youtube.com OR no-reply@youtube.com) "
+                "(invite OR invitation OR приглаш OR editor OR manager "
+                "OR permission OR доступ OR channel)",
+                min(limit, 10),
+            ),
+            mailbox,
         )
     except HttpError as e:
         status, reason = http_error_info(e)
@@ -1353,9 +1460,10 @@ def cmd_mail_inbox_gmail(limit: int) -> dict:
         return {
             "ok": False,
             "cmd": "mail-inbox",
+            "mailbox": mailbox,
             "transport": "gmail-api",
             "error": f"Gmail API {status}: {reason}"[:400],
-            "reply": f"Алгонизм-связной: почта Gmail API — {hint}",
+            "reply": f"Алгонизм-связной: почта `{mailbox}` Gmail API — {hint}",
         }
     lines = [
         f"{i + 1}. {m.get('date')} | {m.get('from')} | {m.get('subject')}"
@@ -1368,14 +1476,15 @@ def cmd_mail_inbox_gmail(limit: int) -> dict:
     return {
         "ok": True,
         "cmd": "mail-inbox",
+        "mailbox": mailbox,
         "transport": "gmail-api",
-        "imapUser": "algonizmail@gmail.com",
+        "imapUser": mailbox,
         "count": len(messages),
         "limit": limit,
         "messages": messages,
         "youtubeInvites": invites,
         "reply": (
-            f"Входящие Gmail `algonizmail@gmail.com` (последние {len(messages)}):\n"
+            f"Входящие Gmail `{mailbox}` (последние {len(messages)}):\n"
             + ("\n".join(lines) if lines else "(нет)")
             + "\n\nПриглашения YouTube:\n"
             + ("\n".join(inv_lines) if inv_lines else "(не найдено)")
@@ -1383,22 +1492,7 @@ def cmd_mail_inbox_gmail(limit: int) -> dict:
     }
 
 
-def cmd_mail_inbox(limit: int = 5) -> dict:
-    """Gmail API if OAuth has gmail.readonly; else IMAP. Password never logged."""
-    limit = max(1, min(int(limit or 5), 20))
-    gmail_ok, _ = _gmail_scope_ok()
-    if gmail_ok:
-        return cmd_mail_inbox_gmail(limit)
-    st = cmd_mail_status()
-    if not st.get("configured"):
-        st["cmd"] = "mail-inbox"
-        st["ok"] = False
-        if not st.get("error"):
-            st["error"] = "Gmail OAuth (gmail.readonly) or IMAP_PASSWORD required"
-        st["reply"] = st.get("reply") or st["error"]
-        return st
-
-    cfg = load_email_cfg()
+def cmd_mail_inbox_imap(cfg: dict[str, str], limit: int, mailbox: str) -> dict:
     try:
         port = int(cfg["port"] or "993")
     except ValueError:
@@ -1414,17 +1508,21 @@ def cmd_mail_inbox(limit: int = 5) -> dict:
                 return {
                     "ok": False,
                     "cmd": "mail-inbox",
+                    "mailbox": mailbox,
+                    "transport": "imap",
                     "error": "IMAP SELECT INBOX failed",
-                    "reply": "Алгонизм-связной: не удалось открыть INBOX.",
+                    "reply": f"Алгонизм-связной: не удалось открыть INBOX `{mailbox}`.",
                 }
             typ, data = M.search(None, "ALL")
             if typ != "OK" or not data or not data[0]:
                 return {
                     "ok": True,
                     "cmd": "mail-inbox",
+                    "mailbox": mailbox,
+                    "transport": "imap",
                     "count": 0,
                     "messages": [],
-                    "reply": "INBOX пуст.",
+                    "reply": f"INBOX `{mailbox}` пуст.",
                 }
             ids = data[0].split()
             pick = ids[-limit:]
@@ -1455,6 +1553,7 @@ def cmd_mail_inbox(limit: int = 5) -> dict:
                         "date": date_iso,
                     }
                 )
+            messages = _tag_mailbox(messages, mailbox)
         finally:
             try:
                 M.logout()
@@ -1465,18 +1564,23 @@ def cmd_mail_inbox(limit: int = 5) -> dict:
         return {
             "ok": False,
             "cmd": "mail-inbox",
+            "mailbox": mailbox,
+            "transport": "imap",
             "error": f"IMAP auth/protocol: {err}",
             "reply": (
-                "Алгонизм-связной: IMAP не принял вход. Проверь IMAP_USER/IMAP_PASSWORD "
-                "в email.env (Gmail App Password) и что IMAP включён в аккаунте Google."
+                f"Алгонизм-связной: IMAP не принял вход в `{mailbox}`. "
+                "Проверь IMAP_USER/IMAP_PASSWORD в email-*.env "
+                "(Gmail App Password) и что IMAP включён в аккаунте Google."
             ),
         }
     except OSError as e:
         return {
             "ok": False,
             "cmd": "mail-inbox",
+            "mailbox": mailbox,
+            "transport": "imap",
             "error": f"IMAP network: {e}"[:200],
-            "reply": f"Алгонизм-связной: сеть/IMAP host — {e}",
+            "reply": f"Алгонизм-связной: сеть/IMAP host `{mailbox}` — {e}",
         }
 
     lines = [
@@ -1486,14 +1590,89 @@ def cmd_mail_inbox(limit: int = 5) -> dict:
     return {
         "ok": True,
         "cmd": "mail-inbox",
+        "mailbox": mailbox,
+        "transport": "imap",
         "count": len(messages),
         "limit": limit,
-        "imapUser": cfg["user"],
+        "imapUser": mailbox,
         "messages": messages,
         "reply": (
-            f"Входящие `{cfg['user']}` (последние {len(messages)}):\n"
+            f"Входящие `{mailbox}` (последние {len(messages)}):\n"
             + ("\n".join(lines) if lines else "(нет)")
         ),
+    }
+
+
+def _fetch_mailbox(addr: str, limit: int) -> dict:
+    info = _mailbox_transport(addr)
+    if not info.get("ready"):
+        return {
+            "ok": True,
+            "cmd": "mail-inbox",
+            "mailbox": addr,
+            "configured": False,
+            "transport": None,
+            "messages": [],
+            "count": 0,
+            "reply": (
+                f"Ящик `{addr}` дан Айе, но нет доступа. "
+                + (info.get("hint") or "")
+            ),
+        }
+    if info.get("transport") == "gmail-api":
+        return cmd_mail_inbox_gmail(limit, addr)
+    cfg = load_email_cfg(mailbox_env_path(addr))
+    if not (cfg.get("user") or "").strip():
+        cfg["user"] = addr
+    return cmd_mail_inbox_imap(cfg, limit, addr)
+
+
+def cmd_mail_inbox(limit: int = 5, mailbox: str = "") -> dict:
+    """All given Algonism inboxes: Gmail API for OAuth account, IMAP for extras."""
+    limit = max(1, min(int(limit or 5), 20))
+    boxes = configured_mailboxes()
+    want = (mailbox or "").strip().lower()
+    if want:
+        boxes = [b for b in boxes if b == want or b.startswith(want)]
+        if not boxes:
+            return {
+                "ok": False,
+                "cmd": "mail-inbox",
+                "error": f"ящик {mailbox} не в списке наблюдения",
+            }
+    results = [_fetch_mailbox(addr, limit) for addr in boxes]
+    messages: list[dict] = []
+    invites: list[dict] = []
+    replies: list[str] = []
+    watched = 0
+    for one in results:
+        if one.get("ok") and one.get("transport"):
+            watched += 1
+        messages.extend(one.get("messages") or [])
+        invites.extend(one.get("youtubeInvites") or [])
+        if one.get("reply"):
+            replies.append(str(one["reply"]))
+    any_err = next((r for r in results if not r.get("ok") and r.get("transport")), None)
+    return {
+        "ok": True if watched or not any_err else False,
+        "cmd": "mail-inbox",
+        "count": len(messages),
+        "limit": limit,
+        "mailboxes": [
+            {
+                "mailbox": r.get("mailbox"),
+                "ok": r.get("ok"),
+                "transport": r.get("transport"),
+                "configured": r.get("configured", bool(r.get("transport"))),
+                "count": r.get("count") or 0,
+                "error": r.get("error"),
+            }
+            for r in results
+        ],
+        "messages": messages,
+        "youtubeInvites": invites,
+        "error": (any_err or {}).get("error") if watched == 0 else None,
+        "reply": "\n\n".join(replies) if replies else "Нет настроенных ящиков.",
     }
 
 
@@ -1843,7 +2022,8 @@ def format_reply(cmd: str, data: dict) -> str:
             "Алгонизм-связной (algonism-svyaznoy; legacy: quazar-youtube-agent / "
             "algonism-youtube): сначала Google-аккаунт (`google-account`), затем YouTube — "
             "status, comments, pending (все выданные каналы), usefulness, reply, scopes, "
-            "watchlist, sync-likes. Почта — mail-status, mail-inbox. "
+            "watchlist, sync-likes. Почта — mail-status, mail-inbox "
+            "(algonizmail + algonizmdr). "
             "Telegram — telegram-status, telegram-updates, telegram-send. "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
@@ -1905,7 +2085,7 @@ def main() -> int:
     elif cmd == "mail-status":
         data = cmd_mail_status()
     elif cmd == "mail-inbox":
-        data = cmd_mail_inbox(limit=args.limit)
+        data = cmd_mail_inbox(limit=args.limit, mailbox=args.channel)
     elif cmd == "telegram-status":
         data = cmd_telegram_status()
     elif cmd == "telegram-updates":

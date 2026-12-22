@@ -1870,11 +1870,12 @@ def process_mail_events(st: dict, chat_key: str) -> None:
         frm = item.get("from") or "—"
         subj = item.get("subject") or "(без темы)"
         snip = (item.get("snippet") or "").strip()
-        log(f"MAIL_EVENT {mid[:12]} {subj[:80]}")
-        lines = [f"Почта Айи: новое письмо.", f"От: {frm}", f"Тема: {subj}"]
+        mbox = item.get("mailbox") or "algonizmail@gmail.com"
+        log(f"MAIL_EVENT {mbox} {mid[:24]} {subj[:80]}")
+        lines = [f"Почта Айи ({mbox}): новое письмо.", f"От: {frm}", f"Тема: {subj}"]
         low = f"{subj} {snip}".lower()
         if "youtube" in low and ("приглаш" in low or "invite" in low or "редактор" in low):
-            lines.append("Это приглашение на канал YouTube — примите его в Gmail под algonizmail.")
+            lines.append(f"Это приглашение на канал YouTube — примите его в Gmail под {mbox}.")
         elif "заявка" in low and "граждан" in low:
             lines.append("Похоже на заявку на гражданство — разберу по тексту.")
             http_json(
