@@ -425,19 +425,24 @@ fn send_citizenship_application_blocking(
     name: &str,
     applicant_email: &str,
     reason: &str,
+    login: &str,
+    application_id: &str,
 ) -> Result<(), String> {
     let body = format!(
-        "--- НОВАЯ ЗАЯВКА НА ГРАЖДАНСТВО КВАЗАРА ---\n\
+        "--- НОВАЯ ЗАЯВКА (КАНДИДАТ, ЖДЁМ ВКЛАД) ---\n\
+         Логин: {login}\n\
          Имя: {name}\n\
          Email: {email}\n\
-         Полезность: {reason}\n\
+         Заявка id: {application_id}\n\
+         Заявленный вклад: {reason}\n\
+         Гражданство только после исполнения, ст. 19.\n\
          --- КОНЕЦ ЗАЯВКИ ---",
         email = applicant_email,
     );
     send_plain_email_blocking(
         config,
         to_email,
-        "Новая заявка на гражданство Квазара",
+        "Новая заявка (кандидат, ждём вклад)",
         body,
     )
 }
@@ -448,12 +453,16 @@ pub async fn send_citizenship_application(
     name: &str,
     applicant_email: &str,
     reason: &str,
+    login: &str,
+    application_id: &str,
 ) -> Result<(), String> {
     let config = config.clone();
     let to_email = to_email.to_string();
     let name = name.to_string();
     let applicant_email = applicant_email.to_string();
     let reason = reason.to_string();
+    let login = login.to_string();
+    let application_id = application_id.to_string();
 
     timeout(
         Duration::from_secs(25),
@@ -464,6 +473,8 @@ pub async fn send_citizenship_application(
                 &name,
                 &applicant_email,
                 &reason,
+                &login,
+                &application_id,
             )
         }),
     )

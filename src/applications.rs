@@ -27,6 +27,12 @@ pub struct ApplicationRow {
     pub review_note: Option<String>,
     pub reviewed_by: Option<String>,
     pub reviewed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfilled_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfillment_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfillment_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,8 +194,18 @@ pub async fn list_applications(
         .filter(|s| !s.is_empty());
 
     if let Some(status) = status_filter {
-        if !matches!(status, "pending" | "confirmed" | "approved" | "rejected") {
-            return response::bad_request("status must be pending, confirmed, approved, or rejected");
+        if !matches!(
+            status,
+            "pending"
+                | "confirmed"
+                | "awaiting_contribution"
+                | "fulfilled"
+                | "approved"
+                | "rejected"
+        ) {
+            return response::bad_request(
+                "status must be pending, confirmed, awaiting_contribution, fulfilled, approved, or rejected",
+            );
         }
     }
 
@@ -253,6 +269,9 @@ pub async fn list_applications(
                 review_note,
                 reviewed_by: c.decided_by.clone(),
                 reviewed_at: c.decided_at,
+                fulfilled_at: c.fulfilled_at,
+                fulfillment_note: c.fulfillment_note.filter(|s| !s.is_empty()),
+                fulfillment_url: c.fulfillment_url.filter(|s| !s.is_empty()),
             }
         })
         .collect();

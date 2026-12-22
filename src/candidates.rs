@@ -40,6 +40,28 @@ pub struct CandidateRow {
     pub updated_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
     pub decided_by: Option<String>,
+    pub fulfilled_at: Option<DateTime<Utc>>,
+    pub fulfillment_note: Option<String>,
+    pub fulfillment_url: Option<String>,
+}
+
+impl CandidateRow {
+    pub fn reason(&self) -> String {
+        self.payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    pub fn login(&self) -> String {
+        self.payload
+            .get("login")
+            .and_then(|v| v.as_str())
+            .or(self.display_name.as_deref())
+            .unwrap_or("")
+            .to_string()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,7 +91,10 @@ const CANDIDATE_SELECT: &str = r#"
         created_at,
         updated_at,
         decided_at,
-        decided_by
+        decided_by,
+        fulfilled_at,
+        fulfillment_note,
+        fulfillment_url
     FROM candidates
 "#;
 
@@ -88,7 +113,10 @@ pub async fn get_candidate(pool: &PgPool, id: Uuid) -> Result<Option<CandidateRo
             created_at,
             updated_at,
             decided_at,
-            decided_by
+            decided_by,
+            fulfilled_at,
+            fulfillment_note,
+            fulfillment_url
         FROM candidates
         WHERE id = $1
         "#,
@@ -145,10 +173,12 @@ pub async fn list_candidates(
           CASE status
               WHEN 'pending' THEN 0
               WHEN 'confirmed' THEN 1
+              WHEN 'awaiting_contribution' THEN 1
               WHEN 'Active' THEN 1
-              WHEN 'approved' THEN 2
-              WHEN 'Approved' THEN 2
-              ELSE 3
+              WHEN 'fulfilled' THEN 2
+              WHEN 'approved' THEN 3
+              WHEN 'Approved' THEN 3
+              ELSE 4
           END,
           created_at DESC
         LIMIT 500
@@ -163,6 +193,66 @@ pub async fn list_candidates(
         q = q.bind(s);
     }
     q.fetch_all(pool).await
+}
+
+/// Record or refresh declared-contribution evidence (ст. 19).
+pub async fn mark_fulfillment(
+    pool: &PgPool,
+    id: Uuid,
+    note: &str,
+    url: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE candidates
+        SET fulfillment_note = $2,
+            fulfillment_url = $3,
+            fulfilled_at = NOW(),
+            status = 'fulfilled',
+            updated_at = NOW()
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .bind(note)
+    .bind(url)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// After usefulness-based citizenship, keep the portal row in sync (ст. 19).
+pub async fn sync_portal_after_usefulness_grant(
+    pool: &PgPool,
+    citizen_id: &str,
+    email: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    if citizen_id.starts_with("cand-") || citizen_id.starts_with("guest-") {
+        return Ok(());
+    }
+    let Some(email) = email.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    sqlx::query(
+        r#"
+        UPDATE candidates
+        SET fulfilled_at = COALESCE(fulfilled_at, NOW()),
+            fulfillment_note = COALESCE(NULLIF(BTRIM(fulfillment_note), ''), 'полезность (ст. 19)'),
+            status = 'approved',
+            citizen_id = $1,
+            decided_at = COALESCE(decided_at, NOW()),
+            decided_by = COALESCE(decided_by, 'aiya'),
+            updated_at = NOW()
+        WHERE kind = 'citizenship'
+          AND lower(email) = lower($2)
+          AND status NOT IN ('approved', 'rejected', 'timed_out')
+        "#,
+    )
+    .bind(citizen_id)
+    .bind(email)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Upsert a citizenship candidate (same id as applications.id).

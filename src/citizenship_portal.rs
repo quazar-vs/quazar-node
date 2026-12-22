@@ -173,11 +173,27 @@ pub struct ApplicationStatusResponse {
     pub review_note: Option<String>,
     pub reviewed_by: Option<String>,
     pub reviewed_at: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
+    pub fulfilled_at: Option<DateTime<Utc>>,
+    pub fulfillment_note: Option<String>,
+    pub fulfillment_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ReviewApplicationRequest {
     pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FulfillApplicationRequest {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub email_already_verified: Option<bool>,
+    #[serde(default)]
+    pub evidence: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +210,14 @@ pub struct MyApplicationSummary {
     pub status: String,
     pub login: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfilled_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfillment_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfillment_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +227,127 @@ pub struct MyApplicationsResponse {
     /// True when this email already belongs to a real citizen (portal chat OK; apply blocked).
     #[serde(default)]
     pub is_citizen: bool,
+}
+
+const ARTICLE19_NOTIFY: &str = "algonizmail@gmail.com";
+
+fn article19_notify_recipients() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(n) = notify_email() {
+        if !n.is_empty() {
+            out.push(n);
+        }
+    }
+    if !out
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ARTICLE19_NOTIFY))
+    {
+        out.push(ARTICLE19_NOTIFY.to_string());
+    }
+    out
+}
+
+fn enrich_my_summary(
+    id: String,
+    status: String,
+    login: Option<String>,
+    created_at: DateTime<Utc>,
+    row: Option<&crate::candidates::CandidateRow>,
+) -> MyApplicationSummary {
+    MyApplicationSummary {
+        id,
+        status,
+        login,
+        created_at,
+        reason: row.map(|r| r.reason()).filter(|s| !s.is_empty()),
+        fulfilled_at: row.and_then(|r| r.fulfilled_at),
+        fulfillment_note: row
+            .and_then(|r| r.fulfillment_note.clone())
+            .filter(|s| !s.is_empty()),
+        fulfillment_url: row
+            .and_then(|r| r.fulfillment_url.clone())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+async fn load_candidate_row(
+    state: &AppState,
+    id: &str,
+) -> Option<crate::candidates::CandidateRow> {
+    let uuid = Uuid::parse_str(id).ok()?;
+    crate::candidates::get_candidate(&state.db, uuid)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn truncate_chat(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+async fn notify_article19_new_application(
+    login: &str,
+    full_name: &str,
+    email: &str,
+    reason: &str,
+    application_id: &str,
+) {
+    let Some(smtp) = SmtpConfig::from_env() else {
+        tracing::warn!("SMTP not configured — skipping citizenship application notification");
+        return;
+    };
+    for to in article19_notify_recipients() {
+        if let Err(e) = send_citizenship_application(
+            &smtp,
+            &to,
+            full_name,
+            email,
+            reason,
+            login,
+            application_id,
+        )
+        .await
+        {
+            tracing::warn!(
+                to = %to,
+                error = %e,
+                "failed to send citizenship application notification"
+            );
+        }
+    }
+}
+
+async fn wake_aiya_article19(
+    state: &Arc<AppState>,
+    application_id: &str,
+    email: &str,
+    login: &str,
+    content: &str,
+) {
+    let content = truncate_chat(content, crate::chat::MAX_MESSAGE_LEN);
+    if let Err(e) = crate::candidate_chat::announce_candidate_notice(
+        state,
+        application_id,
+        email,
+        login,
+        &content,
+    )
+    .await
+    {
+        tracing::warn!(
+            application_id,
+            error = %e,
+            "failed to announce candidate notice to Aiya"
+        );
+    }
 }
 
 /// POST /api/my-applications — latest citizenship + legacy street-mayor apps for a verified email.
@@ -248,12 +393,16 @@ pub async fn my_applications(
     )
     .await
     {
-        Ok(Some((id, status, login, created_at))) => Some(MyApplicationSummary {
-            id,
-            status,
-            login,
-            created_at,
-        }),
+        Ok(Some((id, status, login, created_at))) => {
+            let row = load_candidate_row(&state, &id).await;
+            Some(enrich_my_summary(
+                id,
+                status,
+                login,
+                created_at,
+                row.as_ref(),
+            ))
+        }
         Ok(None) => None,
         Err(e) => {
             return response::internal_error(format!("Failed to load citizenship application: {e}"));
@@ -267,12 +416,16 @@ pub async fn my_applications(
     )
     .await
     {
-        Ok(Some((id, status, login, created_at))) => Some(MyApplicationSummary {
-            id,
-            status,
-            login,
-            created_at,
-        }),
+        Ok(Some((id, status, login, created_at))) => {
+            let row = load_candidate_row(&state, &id).await;
+            Some(enrich_my_summary(
+                id,
+                status,
+                login,
+                created_at,
+                row.as_ref(),
+            ))
+        }
         Ok(None) => None,
         Err(e) => {
             return response::internal_error(format!("Failed to load mayor application: {e}"));
@@ -431,7 +584,7 @@ pub async fn submit_application(
             "confirmed",
             String::new(),
             Some(Utc::now()),
-            "Заявка принята и ожидает рассмотрения. Email уже был подтверждён.".to_string(),
+            "Заявка принята. Вы кандидат: выполните вклад.".to_string(),
         )
     } else {
         // Generate + send the verification code to applicant email (1st email).
@@ -498,15 +651,9 @@ pub async fn submit_application(
         return response::internal_error(format!("Failed to save application: {e}"));
     }
 
-    // Notify admins (best-effort). Prefer NOTIFY_EMAIL over SMTP From.
-    if let Some(smtp) = SmtpConfig::from_env() {
-        let notify_to = notify_email().unwrap_or_else(|| smtp.user.clone());
-        if let Err(e) =
-            send_citizenship_application(&smtp, &notify_to, &full_name, &email, &reason).await
-        {
-            tracing::warn!(to = %notify_to, error = %e, "failed to send citizenship application notification");
-        }
-        if auto_confirm {
+    notify_article19_new_application(&login, &full_name, &email, &reason, &id.to_string()).await;
+    if auto_confirm {
+        if let Some(smtp) = SmtpConfig::from_env() {
             if let Err(e) = send_citizenship_confirmation(&smtp, &email, &id.to_string()).await {
                 tracing::warn!(
                     email = %email,
@@ -516,8 +663,17 @@ pub async fn submit_application(
                 );
             }
         }
-    } else {
-        tracing::warn!("SMTP not configured — skipping notification email");
+        let reason_short = truncate_chat(&reason, 800);
+        wake_aiya_article19(
+            &state,
+            &id.to_string(),
+            &email,
+            &login,
+            &format!(
+                "Новая заявка на гражданство @{login} (ст. 19). Заявленный вклад: {reason_short}. Статус: кандидат. Гражданство после исполнения."
+            ),
+        )
+        .await;
     }
 
     Json(ApiResponse::success(SubmitApplicationResponse {
@@ -603,10 +759,23 @@ pub async fn verify_application_code(
         tracing::warn!("SMTP not configured — skipping confirmation email");
     }
 
+    let login = row.login();
+    let reason_short = truncate_chat(&row.reason(), 800);
+    wake_aiya_article19(
+        &state,
+        &id.to_string(),
+        &email,
+        &login,
+        &format!(
+            "Новая заявка на гражданство @{login} (ст. 19). Заявленный вклад: {reason_short}. Статус: кандидат. Гражданство после исполнения."
+        ),
+    )
+    .await;
+
     Json(ApiResponse::success(VerifyApplicationResponse {
         id: id.to_string(),
         status: "confirmed".to_string(),
-        message: "Email подтверждён. Статус заявки обновлён.".to_string(),
+        message: "Email подтверждён. Вы кандидат: выполните вклад.".to_string(),
     }))
     .into_response()
 }
@@ -647,6 +816,7 @@ pub async fn get_application_status(
                 .get("review_note")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let reason = row.reason();
             let out = ApplicationStatusResponse {
                 id: row.id,
                 login,
@@ -659,6 +829,10 @@ pub async fn get_application_status(
                 review_note,
                 reviewed_by: row.decided_by,
                 reviewed_at: row.decided_at,
+                reason: Some(reason).filter(|s| !s.is_empty()),
+                fulfilled_at: row.fulfilled_at,
+                fulfillment_note: row.fulfillment_note.filter(|s| !s.is_empty()),
+                fulfillment_url: row.fulfillment_url.filter(|s| !s.is_empty()),
             };
             Json(ApiResponse::success(out)).into_response()
         }
@@ -691,11 +865,20 @@ async fn update_application_review_status(
     let current_status = candidate.status.clone();
 
     match next_status {
-        "approved" if current_status != "confirmed" => {
-            return response::bad_request("Одобрить можно только подтверждённую заявку");
+        "approved" if current_status != "fulfilled" => {
+            return response::bad_request(
+                "Сначала кандидат должен выполнить заявленный вклад (ст. 19)",
+            );
         }
-        "rejected" if !matches!(current_status.as_str(), "pending" | "confirmed") => {
-            return response::bad_request("Отклонить можно только pending или confirmed заявку");
+        "rejected"
+            if !matches!(
+                current_status.as_str(),
+                "pending" | "confirmed" | "awaiting_contribution" | "fulfilled"
+            ) =>
+        {
+            return response::bad_request(
+                "Отклонить можно только pending, confirmed, awaiting_contribution или fulfilled заявку",
+            );
         }
         _ => {}
     }
@@ -901,6 +1084,92 @@ async fn update_application_review_status(
         }
         Err(e) => response::internal_error(format!("Failed to update application: {e}")),
     }
+}
+
+/// POST /api/application/:id/fulfill — candidate marks declared contribution done (ст. 19).
+/// Email session matches `/api/my-applications` (peek, not take).
+pub async fn fulfill_application(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<FulfillApplicationRequest>,
+) -> impl IntoResponse {
+    let email = normalize_email(&req.email);
+    if !is_valid_email(&email) {
+        return response::bad_request("Введите корректный email-адрес");
+    }
+
+    let client_claims_verified = req.email_already_verified.unwrap_or(false);
+    if !client_claims_verified || !peek_recent_email_verification(&email) {
+        return response::forbidden(
+            "Сначала подтвердите email через вход на сайте, затем повторите запрос",
+        );
+    }
+
+    let evidence = req
+        .evidence
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if evidence.is_empty() {
+        return response::bad_request("Укажите evidence — описание исполнения вклада");
+    }
+    if evidence.len() > 5000 {
+        return response::bad_request("evidence слишком длинное (макс. 5000 символов)");
+    }
+    let url = req
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if let Some(u) = url.as_deref() {
+        if u.len() > 2000 {
+            return response::bad_request("url слишком длинный (макс. 2000 символов)");
+        }
+    }
+
+    let id = match Uuid::parse_str(&id) {
+        Ok(v) => v,
+        Err(_) => return response::bad_request("Некорректный id заявки"),
+    };
+
+    let row = match crate::candidates::get_candidate(&state.db, id).await {
+        Ok(Some(r)) if r.kind == crate::candidates::KIND_CITIZENSHIP => r,
+        Ok(Some(_)) | Ok(None) => return response::not_found("Заявка не найдена"),
+        Err(e) => return response::internal_error(format!("Failed to load application: {e}")),
+    };
+
+    let app_email = row.email.clone().unwrap_or_default();
+    if !app_email.eq_ignore_ascii_case(&email) {
+        return response::forbidden("Email не совпадает с заявкой");
+    }
+
+    match row.status.as_str() {
+        "pending" | "confirmed" | "awaiting_contribution" | "fulfilled" => {}
+        _ => {
+            return response::bad_request(
+                "Исполнение можно отметить только для активной заявки кандидата",
+            );
+        }
+    }
+
+    if let Err(e) =
+        crate::candidates::mark_fulfillment(&state.db, id, &evidence, url.as_deref()).await
+    {
+        return response::internal_error(format!("Failed to record fulfillment: {e}"));
+    }
+
+    let login = row.login();
+    let url_part = url.as_deref().unwrap_or("");
+    let chat = format!("Кандидат @{login} отметил исполнение: {evidence} {url_part}");
+    wake_aiya_article19(&state, &id.to_string(), &email, &login, &chat).await;
+
+    Json(ApiResponse::success(serde_json::json!({
+        "status": "fulfilled",
+        "message": "Исполнение отмечено. Айя проверяет вклад."
+    })))
+    .into_response()
 }
 
 pub async fn approve_application(

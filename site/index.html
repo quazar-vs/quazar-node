@@ -1204,6 +1204,8 @@ nav a.nav-register.is-auth:hover {
 }
 .apply-pill.pending { background: var(--cyan-dim); color: var(--cyan); }
 .apply-pill.confirmed,
+.apply-pill.awaiting_contribution { background: var(--cyan-dim); color: var(--cyan); }
+.apply-pill.fulfilled,
 .apply-pill.approved { background: var(--signal-soft); color: #7dceb0; }
 .apply-pill.rejected,
 .apply-pill.timed_out { background: var(--danger-soft); color: var(--danger); }
@@ -2343,17 +2345,17 @@ body.modal-open { overflow: hidden; }
           <div class="step" data-animate>
             <div class="step-number">01</div>
             <h3>Подайте заявку</h3>
-            <p>Войдите с email, заполните форму заявки и отправьте её на рассмотрение</p>
+            <p>Войдите с email и станьте кандидатом. Гражданство за одну анкету не выдаётся (ст. 19)</p>
           </div>
           <div class="step" data-animate>
             <div class="step-number">02</div>
-            <h3>Испытательный срок</h3>
-            <p>Один месяц знакомства с сообществом, участия в обсуждениях и первых проектах</p>
+            <h3>Выполните вклад</h3>
+            <p>Сделайте то, что заявили, и отметьте исполнение в статусе заявки</p>
           </div>
           <div class="step" data-animate>
             <div class="step-number">03</div>
-            <h3>Голосование</h3>
-            <p>После испытательного срока сообщество голосует за присвоение полного гражданства</p>
+            <h3>Айя подтверждает</h3>
+            <p>Айя проверяет вклад и дарует гражданство: роль «Гражданин»</p>
           </div>
         </div>
       </div>
@@ -2382,8 +2384,8 @@ body.modal-open { overflow: hidden; }
       <div class="container">
         <div class="section-header center">
           <span class="tag">Заявка</span>
-          <h2>Подать заявку на гражданство</h2>
-          <p>Мэрство с портала недоступно. Путь: гражданство → Passport → мэрство. Email — из подтверждённой сессии входа</p>
+          <h2>Ст. 19: заявка → вклад → Айя подтверждает</h2>
+          <p>Мэрство с портала недоступно. Путь: кандидат → вклад → гражданство → Passport → мэрство. Email — из подтверждённой сессии входа</p>
         </div>
         <div class="form-wrapper apply-portal">
           <nav class="apply-tabs" aria-label="Заявка">
@@ -5042,7 +5044,7 @@ body.modal-open { overflow: hidden; }
       function renderKindSwitcher(_kind) {
         return ''
           + '<div class="apply-kind" id="portalApplyKind">'
-          + '  <p style="margin:0 0 0.75rem"><strong>Гражданство</strong></p>'
+          + '  <p style="margin:0 0 0.75rem"><strong>Ст. 19: заявка → вклад → Айя подтверждает</strong></p>'
           + '  <p class="field-hint" style="margin:0">'
           + 'Мэрство с лендинга недоступно. Сначала гражданство, затем Passport — мэрство только гражданину в приложении.'
           + '</p>'
@@ -5085,7 +5087,7 @@ body.modal-open { overflow: hidden; }
       /** Block resubmit for active / approved apps; rejected & timed_out may apply again. */
       function isApplyBlockedStatus(status) {
         var s = String(status || '').toLowerCase();
-        return s === 'pending' || s === 'confirmed' || s === 'approved';
+        return s === 'pending' || s === 'confirmed' || s === 'awaiting_contribution' || s === 'fulfilled' || s === 'approved';
       }
 
       function applyBlockMessage(status) {
@@ -5093,7 +5095,77 @@ body.modal-open { overflow: hidden; }
         if (s === 'approved') {
           return 'Заявка уже одобрена. Повторная подача недоступна.';
         }
+        if (s === 'fulfilled') {
+          return 'Айя проверяет вклад.';
+        }
+        if (s === 'confirmed' || s === 'awaiting_contribution') {
+          return 'Вы кандидат. Выполните вклад…';
+        }
+        if (s === 'pending') {
+          return 'Заявка уже подана. Подтвердите email, затем выполните вклад.';
+        }
         return 'Заявка уже подана, ожидайте ответ.';
+      }
+
+      function article19StepIndex(status) {
+        var s = String(status || '').toLowerCase();
+        if (s === 'approved' || s === 'fulfilled') return 3;
+        if (s === 'confirmed' || s === 'awaiting_contribution' || s === 'pending') return 2;
+        return 1;
+      }
+
+      function renderArticle19Steps(status) {
+        var s = String(status || '').toLowerCase();
+        var step = article19StepIndex(s);
+        function item(n, label, done, current) {
+          var mark = done ? '✓ ' : (current ? '→ ' : '');
+          var weight = current ? 'font-weight:700;' : '';
+          return '<li style="' + weight + '">' + mark + n + '. ' + escapeHtml(label) + '</li>';
+        }
+        return ''
+          + '<ol class="article19-steps" style="margin:0.75rem 0 1rem;padding-left:1.2rem">'
+          + item(1, 'Заявка → кандидат', step >= 1, step === 1)
+          + item(2, 'Кандидат выполняет заявленный вклад', step >= 2, step === 2)
+          + item(3, 'Айя подтверждает исполнение', s === 'approved', s === 'fulfilled')
+          + '</ol>';
+      }
+
+      function canFulfillStatus(status) {
+        var s = String(status || '').toLowerCase();
+        return s === 'pending' || s === 'confirmed' || s === 'awaiting_contribution' || s === 'fulfilled';
+      }
+
+      function safeHttpUrl(url) {
+        var u = String(url || '').trim();
+        if (!/^https?:\/\//i.test(u)) return '';
+        return u;
+      }
+
+      function renderFulfillmentFields(a) {
+        var href = safeHttpUrl(a && a.fulfillment_url);
+        return ''
+          + '<dt>Заявленный вклад</dt><dd>' + escapeHtml((a && a.reason) || '—') + '</dd>'
+          + '<dt>Исполнение</dt><dd>' + escapeHtml((a && a.fulfillment_note) || '—') + '</dd>'
+          + '<dt>Ссылка исполнения</dt><dd>' + (href
+            ? '<a href="' + escapeHtml(href) + '" rel="noopener noreferrer" target="_blank">' + escapeHtml(href) + '</a>'
+            : '—') + '</dd>'
+          + '<dt>Отмечено</dt><dd>' + ((a && a.fulfilled_at) ? escapeHtml(formatDate(a.fulfilled_at)) : '—') + '</dd>';
+      }
+
+      function renderFulfillForm(status) {
+        if (!canFulfillStatus(status)) return '';
+        if (typeof hasConfirmedEmail !== 'function' || !hasConfirmedEmail()) {
+          return '<p class="field-hint">Чтобы отметить исполнение, войдите с подтверждённым email.</p>';
+        }
+        return ''
+          + '<form class="stack" id="portal-fulfill-form" style="margin-top:1rem">'
+          + '  <p style="margin:0 0 0.5rem"><strong>Отметить исполнение</strong></p>'
+          + '  <div class="form-group"><label for="portal_fulfill_evidence">Что сделано</label>'
+          + '    <textarea id="portal_fulfill_evidence" required maxlength="5000" placeholder="Кратко опишите исполненный вклад"></textarea></div>'
+          + '  <div class="form-group"><label for="portal_fulfill_url">Ссылка (необязательно)</label>'
+          + '    <input id="portal_fulfill_url" maxlength="2000" type="url" placeholder="https://"></div>'
+          + '  <button class="btn btn-primary" type="submit" id="portalFulfillBtn">Отметить исполнение</button>'
+          + '</form>';
       }
 
       async function fetchMyApplications(email) {
@@ -5310,7 +5382,7 @@ body.modal-open { overflow: hidden; }
           sessionStorage.setItem(SESSION_ID_KEY, id);
           setApplyKind('citizenship');
           keepMessageOnNextRender = true;
-          showMessage((res.data && res.data.message) || 'Заявка принята и ожидает рассмотрения.', 'ok');
+          showMessage((res.data && res.data.message) || 'Вы кандидат. Выполните вклад. Айя уже видит заявку.', 'ok');
           // Block resubmit UI on apply tab; status remains available via button / tab.
           renderAlreadyApplied('citizenship', {
             id: id,
@@ -5363,6 +5435,7 @@ body.modal-open { overflow: hidden; }
         resPanel.innerHTML = ''
           + '<h3 style="font-family:var(--font-display);margin:0 0 0.6rem;font-size:1.35rem;color:var(--ll-navy);">' + escapeHtml(a.full_name) + '</h3>'
           + pill(a.status)
+          + renderArticle19Steps(a.status)
           + '<dl>'
           + '<dt>Тип</dt><dd>Гражданство</dd>'
           + '<dt>ID</dt><dd><code>' + escapeHtml(a.id) + '</code></dd>'
@@ -5374,7 +5447,51 @@ body.modal-open { overflow: hidden; }
           + '<dt>Решение</dt><dd>' + (a.reviewed_at ? escapeHtml(formatDate(a.reviewed_at)) : '—') + '</dd>'
           + '<dt>Кем проверена</dt><dd>' + escapeHtml(a.reviewed_by || '—') + '</dd>'
           + '<dt>Комментарий</dt><dd>' + escapeHtml(a.review_note || '—') + '</dd>'
-          + '</dl>';
+          + renderFulfillmentFields(a)
+          + '</dl>'
+          + renderFulfillForm(a.status);
+
+        var form = document.getElementById('portal-fulfill-form');
+        if (form) {
+          form.addEventListener('submit', async function (ev) {
+            ev.preventDefault();
+            var btn = document.getElementById('portalFulfillBtn');
+            var evidenceEl = document.getElementById('portal_fulfill_evidence');
+            var urlEl = document.getElementById('portal_fulfill_url');
+            var evidence = evidenceEl ? evidenceEl.value.trim() : '';
+            var url = urlEl ? urlEl.value.trim() : '';
+            if (!evidence) {
+              showMessage('Опишите исполнение вклада.', 'err');
+              return;
+            }
+            if (!hasConfirmedEmail()) {
+              showMessage('Сначала войдите с подтверждённым email.', 'err');
+              return;
+            }
+            if (btn) btn.disabled = true;
+            try {
+              var fulfillRes = await api('/api/application/' + encodeURIComponent(id) + '/fulfill', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                body: JSON.stringify({
+                  email: getConfirmedEmail(),
+                  email_already_verified: true,
+                  evidence: evidence,
+                  url: url || undefined
+                })
+              });
+              showMessage((fulfillRes.data && fulfillRes.data.message) || 'Исполнение отмечено. Айя проверяет вклад.', 'ok');
+              await loadCitizenshipStatus(id, resPanel);
+            } catch (err) {
+              if (isSessionAuthError(err)) {
+                showMessage(sessionAuthUserMessage(err), 'err');
+              } else {
+                showMessage(err.message || String(err), 'err');
+              }
+              if (btn) btn.disabled = false;
+            }
+          });
+        }
       }
 
       async function loadStatus(id, kind) {
@@ -5396,7 +5513,7 @@ body.modal-open { overflow: hidden; }
         }
         setApplyKind('citizenship');
         VIEW.innerHTML = ''
-          + '<p class="field-hint">Статус заявки на гражданство. После принятия она ожидает рассмотрения администратором. '
+          + '<p class="field-hint">Ст. 19: заявка → вклад → Айя подтверждает. Гражданство не выдаётся за одну анкету. '
           + 'Мэрство — только в Passport после получения гражданства.</p>'
           + '<div class="apply-status-card" id="portalStatusOut"></div>'
           + passportDownloadCtaHtml();
@@ -5421,6 +5538,8 @@ body.modal-open { overflow: hidden; }
           + '  <button type="button" data-filter="all" class="active">Все</button>'
           + '  <button type="button" data-filter="pending">pending</button>'
           + '  <button type="button" data-filter="confirmed">confirmed</button>'
+          + '  <button type="button" data-filter="awaiting_contribution">awaiting_contribution</button>'
+          + '  <button type="button" data-filter="fulfilled">fulfilled</button>'
           + '  <button type="button" data-filter="approved">approved</button>'
           + '  <button type="button" data-filter="rejected">rejected</button>'
           + '</div>'
@@ -5471,8 +5590,8 @@ body.modal-open { overflow: hidden; }
             return;
           }
           out.innerHTML = items.map(function (a) {
-            var canApprove = a.status === 'confirmed';
-            var canReject = a.status === 'pending' || a.status === 'confirmed';
+            var canApprove = a.status === 'fulfilled';
+            var canReject = a.status === 'pending' || a.status === 'confirmed' || a.status === 'awaiting_contribution' || a.status === 'fulfilled';
             return ''
               + '<div class="apply-card" data-id="' + escapeHtml(a.id) + '">'
               + '  <div class="apply-card-head">'
@@ -5484,6 +5603,10 @@ body.modal-open { overflow: hidden; }
               +      pill(a.status)
               + '  </div>'
               + '  <div class="apply-muted-box"><strong>Причина:</strong> ' + escapeHtml(a.reason) + '</div>'
+              + '  <div class="apply-muted-box"><strong>Исполнение:</strong> ' + escapeHtml(a.fulfillment_note || '—')
+              + (a.fulfillment_url ? ' · ' + escapeHtml(a.fulfillment_url) : '')
+              + (a.fulfilled_at ? ' · ' + escapeHtml(formatDate(a.fulfilled_at)) : '')
+              + '</div>'
               + '  <div class="apply-muted-box"><strong>Комментарий:</strong> ' + escapeHtml(a.review_note || '—') + '</div>'
               + '  <div class="form-group" style="margin-top:0.8rem;margin-bottom:0"><label>Комментарий модератора</label>'
               + '    <textarea class="review-note" placeholder="Причина отклонения или служебная заметка"></textarea></div>'

@@ -1736,7 +1736,7 @@ async fn approve_requires_application_and_login_requires_passport() {
 }
 
 #[tokio::test]
-async fn portal_approve_grants_citizenship_without_passport() {
+async fn portal_approve_requires_fulfillment_article19() {
     use std::sync::Arc;
 
     use axum::extract::{Extension, Path, State};
@@ -1745,7 +1745,9 @@ async fn portal_approve_grants_citizenship_without_passport() {
     use axum::Json;
 
     use crate::auth::AuthContext;
-    use crate::citizenship_portal::{approve_application, ReviewApplicationRequest};
+    use crate::citizenship_portal::{
+        approve_application, fulfill_application, FulfillApplicationRequest, ReviewApplicationRequest,
+    };
     use crate::nodes::NodeRegistry;
     use crate::types::Role;
     use crate::AppState;
@@ -1753,7 +1755,7 @@ async fn portal_approve_grants_citizenship_without_passport() {
     ensure_test_auth_secrets();
 
     let Some(pool) = postgres_pool().await else {
-        eprintln!("skip portal_approve_grants_citizenship_without_passport: PostgreSQL unavailable");
+        eprintln!("skip portal_approve_requires_fulfillment_article19: PostgreSQL unavailable");
         return;
     };
     db::run_migrations(&pool).await.expect("migrations");
@@ -1769,7 +1771,7 @@ async fn portal_approve_grants_citizenship_without_passport() {
     )
     .bind(app_id)
     .bind(&email)
-    .bind(serde_json::json!({"login": login, "external_email": email}))
+    .bind(serde_json::json!({"login": login, "external_email": email, "reason": "код"}))
     .execute(&pool)
     .await
     .expect("portal candidate fixture");
@@ -1784,6 +1786,55 @@ async fn portal_approve_grants_citizenship_without_passport() {
     });
 
     let aiya_auth = AuthContext::from_api_key("aiya".into(), Role::Aiya);
+    let resp = approve_application(
+        State(state.clone()),
+        Extension(aiya_auth.clone()),
+        Path(app_id.to_string()),
+        Json(ReviewApplicationRequest { note: None }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("ст. 19") || text.contains("выполнить заявленный вклад"),
+        "approve without fulfill must cite art. 19, got {text}"
+    );
+
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM citizens WHERE LOWER(name) = LOWER($1))",
+    )
+    .bind(&login)
+    .fetch_one(&pool)
+    .await
+    .expect("citizen exists check");
+    assert!(!exists, "approve without fulfill must not insert citizens");
+
+    crate::register_verify::mark_email_recently_verified(&email);
+    let resp = fulfill_application(
+        State(state.clone()),
+        Path(app_id.to_string()),
+        Json(FulfillApplicationRequest {
+            email: email.clone(),
+            email_already_verified: Some(true),
+            evidence: Some("вклад выполнен: PR".into()),
+            url: Some("https://example.org/pr".into()),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let status: String = sqlx::query_scalar("SELECT status FROM candidates WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("candidate status");
+    assert_eq!(status, "fulfilled");
+
     let resp = approve_application(
         State(state.clone()),
         Extension(aiya_auth),

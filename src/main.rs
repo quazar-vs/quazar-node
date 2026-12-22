@@ -329,6 +329,10 @@ async fn main() {
             "/api/application/:id",
             get(citizenship_portal::get_application_status),
         )
+        .route(
+            "/api/application/:id/fulfill",
+            post(citizenship_portal::fulfill_application),
+        )
         .route("/api/public-config", get(applications::public_config_handler))
         .route("/api/public/stats", get(public_stats_handler))
         .route("/api/citizens", post(session_citizens_handler))

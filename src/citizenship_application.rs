@@ -281,7 +281,17 @@ pub async fn citizenship_application_handler(
     }
 
     let notify_to = notify_email().unwrap_or_else(|| smtp.user.clone());
-    if let Err(e) = send_citizenship_application(&smtp, &notify_to, &name, &email, reason).await {
+    if let Err(e) = send_citizenship_application(
+        &smtp,
+        &notify_to,
+        &name,
+        &email,
+        reason,
+        &name,
+        &application_id,
+    )
+    .await
+    {
         tracing::error!(
             applicant = %email,
             error = %e,

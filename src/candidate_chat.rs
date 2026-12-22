@@ -370,6 +370,42 @@ async fn resolve_portal_identity(
     })
 }
 
+/// Insert a candidate chat line (cand-app-{id}) and push it to plugin / chat-direct.
+/// Does not generate a bot reply.
+pub(crate) async fn announce_candidate_notice(
+    state: &Arc<AppState>,
+    application_id: &str,
+    email: &str,
+    login: &str,
+    content: &str,
+) -> Result<(), String> {
+    let content = validate_message_content(content).map_err(|e| e.to_string())?;
+    let citizen_id = format!("cand-app-{application_id}");
+    ensure_placeholder_citizen(
+        &state.db,
+        &citizen_id,
+        email,
+        "applicant",
+        Some(Role::Candidate.as_str()),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let display_name = if login.trim().is_empty() {
+        display_name_from_email(email)
+    } else {
+        login.trim().to_string()
+    };
+    let identity = PortalIdentity {
+        citizen_id,
+        display_name,
+        chat_role: ChatRole::Candidate,
+    };
+    insert_portal_message(state, &identity, &content)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 async fn load_status_map(
     pool: &PgPool,
     citizen_ids: &[String],

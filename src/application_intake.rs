@@ -346,6 +346,28 @@ pub async fn verify_usefulness(
     )
     .await;
 
+    let email: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT email FROM citizens WHERE id = $1",
+    )
+    .bind(citizen_id)
+    .fetch_one(&state.db)
+    .await
+    .ok()
+    .flatten();
+    if let Err(e) = crate::candidates::sync_portal_after_usefulness_grant(
+        &state.db,
+        citizen_id,
+        email.as_deref(),
+    )
+    .await
+    {
+        tracing::warn!(
+            citizen_id = %citizen_id,
+            error = %e,
+            "portal candidate sync after usefulness grant failed"
+        );
+    }
+
     Ok(json!({
         "citizen_id": citizen_id,
         "role": "Citizen",
