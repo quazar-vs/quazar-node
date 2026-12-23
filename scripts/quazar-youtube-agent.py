@@ -24,9 +24,10 @@ Env:
   YOUTUBE_CHANNEL_ID / QUAZAR_YOUTUBE_CHANNEL_ID = primary channel (UC…)
   YOUTUBE_CHANNEL_IDS / QUAZAR_YOUTUBE_CHANNEL_IDS = extra UC… ids (comma)
   YOUTUBE_CHANNEL_TITLE / QUAZAR_YOUTUBE_CHANNEL_TITLE = display name (optional)
-  QUAZAR_MAILBOXES = extra inboxes (comma); default algonizmail (Gmail API OAuth)
+  QUAZAR_MAILBOXES = extra inboxes (comma); Aiya may have several
+  always: algonizmail@gmail.com + quazardr@gmail.com
   extra IMAP: svyaznoy/email-<local>.env
-  quazardr = Digital Republic YouTube (UCTpUCMrMzeSMw50tGyEENlw), already in pending
+  extra OAuth: svyaznoy/google_token-<local>.json
   Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 """
 from __future__ import annotations
@@ -90,6 +91,7 @@ LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
 DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
 ALGONISM_MAILBOXES = (
     "algonizmail@gmail.com",
+    "quazardr@gmail.com",
 )
 TELEGRAM_ENV = Path(
     os.environ.get(
@@ -167,18 +169,19 @@ def classify_auth_error(exc: BaseException) -> str:
     return msg[:400]
 
 
-def google_creds():
+def google_creds(path: Path | None = None):
     """Load/refresh OAuth token. Does not require a YouTube channel."""
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
 
-    if not TOKEN.exists():
-        raise RuntimeError(f"NOT_AUTHENTICATED token missing: {TOKEN}")
-    creds = Credentials.from_authorized_user_file(str(TOKEN))
+    token_path = path or TOKEN
+    if not token_path.exists():
+        raise RuntimeError(f"NOT_AUTHENTICATED token missing: {token_path}")
+    creds = Credentials.from_authorized_user_file(str(token_path))
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        TOKEN.write_text(creds.to_json())
-        TOKEN.chmod(0o600)
+        token_path.write_text(creds.to_json())
+        token_path.chmod(0o600)
     if not creds.valid:
         raise RuntimeError("OAuth token invalid — reauth required")
     return creds
@@ -1231,6 +1234,17 @@ def configured_mailboxes() -> list[str]:
     return out
 
 
+def mailbox_token_path(addr: str) -> Path | None:
+    local = (addr.split("@")[0] or "").lower()
+    for p in (
+        SVYAZNOY_HOME / f"google_token-{local}.json",
+        HOME / f"google_token-{local}.json",
+    ):
+        if p.is_file():
+            return p
+    return None
+
+
 def mailbox_env_path(addr: str) -> Path:
     local = (addr.split("@")[0] or "").lower()
     extra = SVYAZNOY_HOME / f"email-{local}.env"
@@ -1294,9 +1308,9 @@ def _decode_mime_header(value: str | None) -> str:
     return " ".join(chunks).strip()
 
 
-def _gmail_scope_ok() -> tuple[bool, list[str]]:
+def _gmail_scope_ok(path: Path | None = None) -> tuple[bool, list[str]]:
     try:
-        creds = google_creds()
+        creds = google_creds(path)
     except Exception:
         return False, []
     have = sorted(set(creds.scopes or []))
@@ -1309,6 +1323,7 @@ def _mailbox_transport(addr: str) -> dict:
     gmail_ok, _ = _gmail_scope_ok()
     oauth = oauth_gmail_address() if gmail_ok else ""
     env_path = mailbox_env_path(addr)
+    extra_token = mailbox_token_path(addr)
     cfg = load_email_cfg(env_path) if env_path.is_file() else {}
     imap_user = (cfg.get("user") or "").strip().lower()
     imap_pw = bool(cfg.get("password"))
@@ -1321,6 +1336,16 @@ def _mailbox_transport(addr: str) -> dict:
             "path": str(TOKEN),
             "passwordSet": False,
         }
+    if extra_token is not None:
+        extra_ok, _ = _gmail_scope_ok(extra_token)
+        if extra_ok:
+            return {
+                "mailbox": addr,
+                "transport": "gmail-api",
+                "ready": True,
+                "path": str(extra_token),
+                "passwordSet": False,
+            }
     if imap_matches or (imap_pw and imap_user == addr):
         return {
             "mailbox": addr,
@@ -1329,15 +1354,15 @@ def _mailbox_transport(addr: str) -> dict:
             "path": str(env_path),
             "passwordSet": True,
         }
+    local = (addr.split("@")[0] or "").lower()
     return {
         "mailbox": addr,
         "transport": None,
         "ready": False,
-        "path": str(env_path),
+        "path": str(extra_token or env_path),
         "passwordSet": imap_pw and imap_user == addr,
         "hint": (
-            f"Положите IMAP_PASSWORD в {env_path.name} "
-            "(Gmail App Password этого ящика)."
+            f"нужен OAuth `google_token-{local}.json` или IMAP в `{env_path.name}`"
         ),
     }
 
@@ -1431,11 +1456,11 @@ def _tag_mailbox(messages: list[dict], mailbox: str) -> list[dict]:
     return out
 
 
-def cmd_mail_inbox_gmail(limit: int, mailbox: str) -> dict:
+def cmd_mail_inbox_gmail(limit: int, mailbox: str, token_path: Path | None = None) -> dict:
     from googleapiclient.discovery import build
     from googleapiclient.errors import HttpError
 
-    creds = google_creds()
+    creds = google_creds(token_path)
     gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
     try:
         messages = _tag_mailbox(_gmail_list(gmail, "", limit), mailbox)
@@ -1620,7 +1645,9 @@ def _fetch_mailbox(addr: str, limit: int) -> dict:
             ),
         }
     if info.get("transport") == "gmail-api":
-        return cmd_mail_inbox_gmail(limit, addr)
+        token_path = Path(info["path"]) if info.get("path") else TOKEN
+        extra = token_path if token_path != TOKEN else None
+        return cmd_mail_inbox_gmail(limit, addr, extra)
     cfg = load_email_cfg(mailbox_env_path(addr))
     if not (cfg.get("user") or "").strip():
         cfg["user"] = addr
@@ -2023,7 +2050,7 @@ def format_reply(cmd: str, data: dict) -> str:
             "algonism-youtube): сначала Google-аккаунт (`google-account`), затем YouTube — "
             "status, comments, pending (все выданные каналы), usefulness, reply, scopes, "
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
-            "(algonizmail; канал quazardr = YouTube Digital Republic). "
+            "(все выданные ящики: algonizmail, quazardr, …). "
             "Telegram — telegram-status, telegram-updates, telegram-send. "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
