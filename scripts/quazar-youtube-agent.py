@@ -24,8 +24,8 @@ Env:
   YOUTUBE_CHANNEL_ID / QUAZAR_YOUTUBE_CHANNEL_ID = primary channel (UC…)
   YOUTUBE_CHANNEL_IDS / QUAZAR_YOUTUBE_CHANNEL_IDS = extra UC… ids (comma)
   YOUTUBE_CHANNEL_TITLE / QUAZAR_YOUTUBE_CHANNEL_TITLE = display name (optional)
-  QUAZAR_MAILBOXES = extra inboxes (comma); always watches algonizmail + algonizmdr
-  extra IMAP: svyaznoy/email-<local>.env (e.g. email-algonizmdr.env)
+  QUAZAR_MAILBOXES = extra inboxes (comma); always watches algonizmail + quazardr
+  extra IMAP: svyaznoy/email-<local>.env (e.g. email-quazardr.env)
   Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 """
 from __future__ import annotations
@@ -89,7 +89,7 @@ LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
 DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
 ALGONISM_MAILBOXES = (
     "algonizmail@gmail.com",
-    "algonizmdr@gmail.com",
+    "quazardr@gmail.com",
 )
 TELEGRAM_ENV = Path(
     os.environ.get(
@@ -2023,7 +2023,7 @@ def format_reply(cmd: str, data: dict) -> str:
             "algonism-youtube): сначала Google-аккаунт (`google-account`), затем YouTube — "
             "status, comments, pending (все выданные каналы), usefulness, reply, scopes, "
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
-            "(algonizmail + algonizmdr). "
+            "(algonizmail + quazardr). "
             "Telegram — telegram-status, telegram-updates, telegram-send. "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."

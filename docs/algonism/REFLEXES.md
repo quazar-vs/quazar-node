@@ -48,7 +48,7 @@
 | `RX_CURSOR_LEARN` | Cursor дал ответ, которого не было в памяти | `POST /aiya/learn` (source=`cursor`) + локальный кэш чата; следующий такой вопрос — из знаний Айи, без Cursor |
 | `RX_YOUTUBE_META_TAGS` | Правка title / description / tags ролика канала Квазара | Через связного (`videos.update`); **всегда** теги `shorts`, `reels`, `top`, `алгонизм` + смысловые по ролику; только `channelId=UCPVLdujPGo8lADsUzuukOhA` |
 | `RX_MAIL_DELEGATE` | Вопрос про почту / inbox / непрочитанное | Делегация связному (`--cmd mail-status` / `mail-inbox`); секреты только в `/var/lib/quazar/svyaznoy/email.env` и `email-<ящик>.env` |
-| `RX_MAIL_WATCH` | Новое письмо на ящики Алгонизма (`algonizmail@gmail.com`, `algonizmdr@gmail.com`) | Цикл `quazar-chat-direct` (~45 с): связной `mail-inbox` (все выданные ящики) → объявление в чат; заявка на гражданство → `POST /applications/email/parse` |
+| `RX_MAIL_WATCH` | Новое письмо на ящики Алгонизма (`algonizmail@gmail.com`, `quazardr@gmail.com`) | Цикл `quazar-chat-direct` (~45 с): связной `mail-inbox` (все выданные ящики) → объявление в чат; заявка на гражданство → `POST /applications/email/parse` |
 
 ---
 
