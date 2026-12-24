@@ -16,7 +16,10 @@ usage() {
 Usage:
   quazar-youtube-oauth-swap.sh install <path-to-downloaded.json>
   quazar-youtube-oauth-swap.sh install-inbox   # uses /var/lib/quazar/youtube/inbox/google_client_secret.json
-  quazar-youtube-oauth-swap.sh reauth          # start InstalledAppFlow on :8765
+  quazar-youtube-oauth-swap.sh reauth          # start InstalledAppFlow on :8765 (PRIMARY token — algonizmail)
+  quazar-youtube-oauth-swap.sh reauth-to <token.json> [login_hint]
+      # second account; does NOT overwrite primary youtube/google_token.json
+      # example: reauth-to /var/lib/quazar/svyaznoy/google_token-quazardr.json quazardr@gmail.com
   quazar-youtube-oauth-swap.sh all <json>      # install + reauth
   quazar-youtube-oauth-swap.sh all-inbox
 
@@ -73,6 +76,8 @@ do_install() {
 }
 
 do_reauth() {
+  local dest="${1:-$TOKEN}"
+  local hint="${2:-}"
   if [[ ! -x "$PY" ]]; then
     echo "ERROR: python missing: $PY" >&2
     exit 1
@@ -82,19 +87,22 @@ do_reauth() {
     exit 1
   fi
   validate_secret "$SECRET"
-  if [[ -f "$TOKEN" ]]; then
-    cp -a "$TOKEN" "$TOKEN.bak.$STAMP"
-    echo "backed up token -> $TOKEN.bak.$STAMP"
+  mkdir -p "$(dirname "$dest")"
+  if [[ -f "$dest" ]]; then
+    cp -a "$dest" "$dest.bak.$STAMP"
+    echo "backed up token -> $dest.bak.$STAMP"
   fi
-  echo "Starting OAuth on 127.0.0.1:$PORT (open_browser=False)."
-  echo "On your PC first: ssh -L $PORT:127.0.0.1:$PORT root@<vps>"
-  echo "Then open the printed Google URL in the browser (channel owner account)."
-  exec "$PY" - "$SECRET" "$TOKEN" "$PORT" <<'PY'
+  echo "Starting OAuth on localhost:$PORT (open_browser=False)."
+  echo "token_out=$dest"
+  echo "On your PC first: ssh -L $PORT:localhost:$PORT root@<vps>"
+  echo "Then open the printed Google URL (account ${hint:-that you intend})."
+  exec "$PY" - "$SECRET" "$dest" "$PORT" "$hint" <<'PY'
 import sys
 from pathlib import Path
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 secret, token_path, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+hint = (sys.argv[4] if len(sys.argv) > 4 else "").strip()
 SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -104,14 +112,17 @@ SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
 ]
 flow = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES)
-creds = flow.run_local_server(
-    host="127.0.0.1",
-    port=port,
-    open_browser=False,
-    prompt="consent",
-    authorization_prompt_message="Open this URL in your browser:\n{url}\n",
-    success_message="OAuth OK — можно закрыть вкладку и вернуться в чат.",
-)
+kwargs = {
+    "host": "localhost",
+    "port": port,
+    "open_browser": False,
+    "prompt": "consent",
+    "authorization_prompt_message": "Open this URL in your browser:\n{url}\n",
+    "success_message": "OAuth OK — можно закрыть вкладку и вернуться в чат.",
+}
+if hint:
+    kwargs["login_hint"] = hint
+creds = flow.run_local_server(**kwargs)
 token_path.write_text(creds.to_json())
 token_path.chmod(0o600)
 print(f"wrote {token_path}")
@@ -128,7 +139,10 @@ case "$cmd" in
     do_install "$INBOX_DEFAULT"
     ;;
   reauth)
-    do_reauth
+    do_reauth "$TOKEN"
+    ;;
+  reauth-to)
+    do_reauth "${2:?token.json path required}" "${3:-}"
     ;;
   all)
     do_install "${2:?path to JSON required}"
