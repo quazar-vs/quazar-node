@@ -195,17 +195,27 @@ algonism-svyaznoy --cmd mail-inbox --limit 5
 
 ## Telegram-канал
 
-Секретарь не держит токен бота. Связной читает `/var/lib/quazar/svyaznoy/telegram.env` (`TELEGRAM_BOT_TOKEN`, опционально `TELEGRAM_CHAT_ID` / `TELEGRAM_CHANNEL_ID`, опц. `TELEGRAM_PROXY`).
+Секретарь не держит токен бота. Связной читает `/var/lib/quazar/svyaznoy/telegram.env` (`TELEGRAM_BOT_TOKEN`, опционально `TELEGRAM_CHAT_ID` / `TELEGRAM_CHANNEL_ID`, опц. `TELEGRAM_PROXY`). Токен не класть в git, в `.env` узла и в чат.
 
-Бот должен быть администратором канала, который дали Айе (приходят `channel_post`).
+Симкарта — аккаунт Айи в Telegram; бот — от @BotFather. Айя **общается** в канале через бота (не только смотрит): Секретарь отвечает `telegram-send` с `reply_to_message_id`.
+
+### Как завести
+
+1. Симкарта Айи → Telegram-аккаунт (имя **Айя**).
+2. @BotFather `/newbot` (имя вроде **Quazar Aya**). Токен — только в `telegram.env`.
+3. Канал (например **Квазар** / **Алгонизм**); бот — **админ с правом постить**.
+4. Включить обсуждение/комментарии канала; бота добавить в связанную группу.
+5. `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID=-100…` в `/var/lib/quazar/svyaznoy/telegram.env`, `chmod 600`. Шаблон: `docs/svyaznoy-telegram.env.example` → `telegram.env.example` в том же каталоге. **Не** создавать `telegram.env` с пустым токеном.
+6. `systemctl restart quazar-chat-direct`
+7. Проверка: `algonism-svyaznoy --cmd telegram-status`
 
 ```bash
 algonism-svyaznoy --cmd telegram-status
 algonism-svyaznoy --cmd telegram-updates --limit 12
-# отправка (нужен chat_id): algonism-svyaznoy --cmd telegram-send --channel -100… --text "…"
+# ответ в тред: algonism-svyaznoy --cmd telegram-send --channel -100… --text "…" --parent <message_id>
 ```
 
-Цикл Секретаря (`quazar-chat-direct`) поллит `telegram-updates` каждые `QUAZAR_TELEGRAM_POLL_SEC` (45 с) и пишет новые посты в чат Айи. Без `telegram.env` наблюдение тихо пропускается.
+Цикл Секретаря (`quazar-chat-direct`) поллит `telegram-updates` каждые `QUAZAR_TELEGRAM_POLL_SEC` (45 с). При `QUAZAR_TELEGRAM_AUTO_REPLY=1` (по умолчанию) отвечает в канал через связного и кратко зеркалит в чат узла. Анонимный `channel_post` без `fromId` — только в чат сайта, без ответа в Telegram. Без `telegram.env` наблюдение тихо пропускается. Не рестартовать Секретаря, пока файла с токеном нет.
 
 ---
 

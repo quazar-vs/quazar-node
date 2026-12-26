@@ -1742,6 +1742,30 @@ def save_telegram_state(st: dict) -> None:
     )
 
 
+def ensure_telegram_bot_id(st: dict) -> int | None:
+    """Cache getMe id in telegram_bridge_state.json (once)."""
+    raw = st.get("botId")
+    if raw is not None and raw != "":
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    try:
+        me = telegram_api("getMe").get("result") or {}
+    except Exception:
+        return None
+    bot_id = me.get("id")
+    if bot_id is None:
+        return None
+    st["botId"] = bot_id
+    st["botUsername"] = me.get("username") or ""
+    save_telegram_state(st)
+    try:
+        return int(bot_id)
+    except (TypeError, ValueError):
+        return None
+
+
 def telegram_api(method: str, params: dict[str, str] | None = None) -> dict:
     cfg = load_telegram_cfg()
     token = cfg["token"]
@@ -1831,18 +1855,39 @@ def cmd_telegram_status() -> dict:
         }
     try:
         me = telegram_api("getMe").get("result") or {}
+        username = me.get("username") or ""
+        chat_info: dict | None = None
+        if cfg["chat"]:
+            try:
+                chat_info = telegram_api("getChat", {"chat_id": cfg["chat"]}).get(
+                    "result"
+                ) or {}
+            except Exception as e:
+                chat_info = {"error": str(e)[:200]}
+        title = ""
+        if isinstance(chat_info, dict):
+            title = str(chat_info.get("title") or chat_info.get("username") or "")
+        reply = (
+            f"Telegram связного: бот @{username or '—'}; "
+            f"фильтр чата/канала={cfg['chat'] or 'все, куда бот добавлен'}"
+        )
+        if title:
+            reply += f"; чат «{title}»"
+        reply += "."
         return {
             "ok": True,
             "cmd": "telegram-status",
             "configured": True,
-            "bot": me.get("username"),
+            "bot": username or None,
             "botId": me.get("id"),
             "chatFilter": cfg["chat"] or None,
-            "proxy": bool(cfg["proxy"]),
-            "reply": (
-                f"Telegram связного: бот @{me.get('username') or '—'}; "
-                f"фильтр чата/канала={cfg['chat'] or 'все, куда бот добавлен'}."
+            "chat": (
+                {"id": chat_info.get("id"), "title": title, "type": chat_info.get("type")}
+                if isinstance(chat_info, dict) and not chat_info.get("error")
+                else chat_info
             ),
+            "proxy": bool(cfg["proxy"]),
+            "reply": reply,
         }
     except Exception as e:
         return {
@@ -1866,6 +1911,7 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
         }
     st = load_telegram_state()
     offset = int(st.get("offset") or 0)
+    bot_id = ensure_telegram_bot_id(st)
     try:
         payload = telegram_api(
             "getUpdates",
@@ -1873,7 +1919,12 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
                 "offset": str(offset),
                 "timeout": "0",
                 "allowed_updates": json.dumps(
-                    ["message", "channel_post", "edited_channel_post"]
+                    [
+                        "message",
+                        "edited_message",
+                        "channel_post",
+                        "edited_channel_post",
+                    ]
                 ),
             },
         )
@@ -1891,25 +1942,46 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
         uid = int(upd.get("update_id") or 0)
         if uid >= max_id:
             max_id = uid + 1
-        post = upd.get("channel_post") or upd.get("edited_channel_post") or upd.get("message")
+        post = (
+            upd.get("channel_post")
+            or upd.get("edited_channel_post")
+            or upd.get("message")
+            or upd.get("edited_message")
+        )
         if not isinstance(post, dict):
             continue
+        frm = post.get("from") if isinstance(post.get("from"), dict) else {}
+        from_id = frm.get("id")
+        is_bot = bool(frm.get("is_bot"))
+        if is_bot:
+            continue
+        if bot_id is not None and from_id is not None:
+            try:
+                if int(from_id) == bot_id:
+                    continue
+            except (TypeError, ValueError):
+                pass
         chat = post.get("chat") or {}
         chat_id = _tg_chat_id(post)
         username = str(chat.get("username") or "")
         if not _tg_matches(chat_filter, chat_id, username):
             continue
         text = (post.get("text") or post.get("caption") or "").strip()
-        kind = "channel_post" if upd.get("channel_post") or upd.get("edited_channel_post") else "message"
+        kind = (
+            "channel_post"
+            if upd.get("channel_post") or upd.get("edited_channel_post")
+            else "message"
+        )
         updates.append(
             {
                 "updateId": uid,
                 "kind": kind,
                 "chatId": chat_id,
+                "chatType": chat.get("type") or "",
                 "chatTitle": chat.get("title") or chat.get("username") or chat_id,
-                "from": ((post.get("from") or {}).get("username")
-                         or (post.get("from") or {}).get("first_name")
-                         or ""),
+                "from": (frm.get("username") or frm.get("first_name") or ""),
+                "fromId": str(from_id) if from_id is not None else "",
+                "isBot": is_bot,
                 "text": text,
                 "date": post.get("date"),
                 "messageId": post.get("message_id"),
@@ -1937,7 +2009,7 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
     }
 
 
-def cmd_telegram_send(text: str, chat_id: str = "") -> dict:
+def cmd_telegram_send(text: str, chat_id: str = "", reply_to: str = "") -> dict:
     cfg = load_telegram_cfg()
     if not cfg["token"]:
         return {
@@ -1955,12 +2027,18 @@ def cmd_telegram_send(text: str, chat_id: str = "") -> dict:
         }
     if not body:
         return {"ok": False, "cmd": "telegram-send", "error": "пустой текст"}
+    params: dict[str, str] = {"chat_id": chat, "text": body[:3500]}
+    parent = str(reply_to or "").strip()
+    if parent:
+        params["reply_to_message_id"] = parent
+        params["allow_sending_without_reply"] = "true"
     try:
-        telegram_api("sendMessage", {"chat_id": chat, "text": body[:3500]})
+        telegram_api("sendMessage", params)
         return {
             "ok": True,
             "cmd": "telegram-send",
             "chatId": chat,
+            "replyTo": parent or None,
             "reply": f"Telegram: отправлено в {chat}.",
         }
     except Exception as e:
@@ -2118,7 +2196,7 @@ def main() -> int:
     elif cmd == "telegram-updates":
         data = cmd_telegram_updates(limit=args.limit)
     elif cmd == "telegram-send":
-        data = cmd_telegram_send(args.reply_text, args.channel)
+        data = cmd_telegram_send(args.reply_text, args.channel, args.parent)
     elif cmd == "usefulness":
         data = cmd_usefulness()
     elif cmd == "resolve-handle":

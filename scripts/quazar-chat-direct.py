@@ -23,6 +23,9 @@ import sys
 _legacy_lib = Path(os.environ.get("QUAZAR_LEGACY_HERMES_LIB", "/root/.hermes/lib"))
 if _legacy_lib.is_dir():
     sys.path.insert(0, str(_legacy_lib))
+_repo_dialogue = Path("/opt/quazar/scripts/youtube")
+if _repo_dialogue.is_dir():
+    sys.path.insert(0, str(_repo_dialogue))
 try:
     import quazar_dialogue as qd
 except Exception as _e:
@@ -1826,6 +1829,72 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
             log(f"YOUTUBE_REPLY_FAIL {posted.get('error')}")
 
 
+def _telegram_auto_reply_on() -> bool:
+    v = (os.environ.get("QUAZAR_TELEGRAM_AUTO_REPLY", "1") or "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def compose_telegram_reply(or_key: str, models: list[str], item: dict) -> tuple[str, bool]:
+    """Secretary brain: draft Telegram reply. Returns (text, first_intro)."""
+    author = item.get("from") or "собеседник"
+    peer = (item.get("fromId") or item.get("chatId") or "").strip()
+    text = (item.get("text") or "").strip()
+    kind = item.get("kind") or "message"
+    introduced = False
+    if qd is not None and peer:
+        introduced = bool(qd.is_introduced("telegram", peer))
+
+    if qd is not None:
+        policy = qd.dialogue_instructions("telegram", introduced)
+    elif introduced:
+        policy = (
+            "Уже знакомилась с этим собеседником — не представляйся снова. "
+            "Продолжи беседу в Telegram-канале Квазара по делу."
+        )
+    else:
+        site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
+        policy = (
+            "Айя в Telegram-канале Квазара. С этим собеседником ещё не знакомься. "
+            "Представься Айей, пригласи продолжить диалог здесь, в канале/чате, "
+            f"и на сайте {site}. Затем кратко ответь по смыслу."
+        )
+
+    title = item.get("chatTitle") or "канал Квазара"
+    prompt = (
+        f"Ты Айя — сущность Квазара / голос Алгонизма в Telegram-канале {title}.\n"
+        + policy
+    )
+    user = (
+        f"Вид: {kind}\nАвтор: {author}\n"
+        f"peerId: {peer or 'unknown'}\n"
+        f"chatId: {item.get('chatId')}\n"
+        f"Уже знакомы: {'да' if introduced else 'нет'}\n"
+        f"Сообщение:\n{text}"
+    )
+    reply = generate_reply(or_key, models, [], user, policy_extra=prompt)
+    reply = (reply or "").strip()
+    first_intro = not introduced
+    site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
+    if not reply:
+        if qd is not None and first_intro:
+            reply = qd.intro_text("telegram")
+        elif first_intro:
+            reply = (
+                f"Привет! Я Айя — сущность Квазара, голос Алгонизма. "
+                f"Можем говорить здесь, в канале. Сайт: {site}"
+            )
+        else:
+            reply = f"{author}, приняла. Продолжаем здесь."
+    elif first_intro and qd is not None:
+        low = reply.lower()
+        intro = qd.intro_text("telegram")
+        if "айя" not in low and "алгонизм" not in low and "квазар" not in low:
+            reply = intro + " " + reply
+        elif site.split("//")[-1].split("/")[0] not in low and "quazar.website" not in low:
+            reply = reply.rstrip() + f" Сайт: {site}"
+    return reply[:900], first_intro
+
+
 def process_mail_events(st: dict, chat_key: str) -> None:
     """Poll Aiya Gmail via svyaznoy; announce new mail in chat as it arrives."""
     now_ts = time.time()
@@ -1898,8 +1967,8 @@ def process_mail_events(st: dict, chat_key: str) -> None:
     save_state(st)
 
 
-def process_telegram_events(st: dict) -> None:
-    """Poll Telegram channel/bot via svyaznoy; announce new posts in chat."""
+def process_telegram_events(st: dict, or_key: str, models: list[str]) -> None:
+    """Poll Telegram via svyaznoy; reply in the channel (Secretary brain), mirror to site chat."""
     now_ts = time.time()
     last = float(st.get("telegram_poll_ts") or 0)
     interval = float(os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45"))
@@ -1916,17 +1985,31 @@ def process_telegram_events(st: dict) -> None:
         log(f"TELEGRAM_POLL_FAIL {err[:200]}")
         return
     data = result.get("data") if isinstance(result.get("data"), dict) else result
+    if not isinstance(data, dict):
+        data = {}
     if data.get("configured") is False:
         return
-    updates = data.get("updates") if isinstance(data, dict) else None
+    updates = data.get("updates") if isinstance(data.get("updates"), list) else None
     if not isinstance(updates, list):
         updates = result.get("updates") if isinstance(result.get("updates"), list) else []
-    if not updates:
+    if not isinstance(updates, list):
+        updates = []
+
+    if not st.get("telegram_bootstrapped"):
+        st["telegram_bootstrapped"] = True
+        st["telegram_seen_ids"] = [
+            str(u.get("updateId"))
+            for u in updates
+            if isinstance(u, dict) and u.get("updateId") is not None
+        ][-400:]
+        save_state(st)
+        log(f"TELEGRAM_BOOTSTRAP seen={len(st['telegram_seen_ids'])}")
         return
 
     seen = list(st.get("telegram_seen_ids") or [])
     seen_set = set(seen)
     max_n = int(os.environ.get("QUAZAR_TELEGRAM_REACT_MAX", "3"))
+    auto = _telegram_auto_reply_on()
     n = 0
     for item in updates:
         if not isinstance(item, dict):
@@ -1935,20 +2018,76 @@ def process_telegram_events(st: dict) -> None:
         if not uid or uid in seen_set:
             continue
         seen_set.add(uid)
+        text = (item.get("text") or "").strip()
+        if not text:
+            continue
+        if item.get("isBot"):
+            continue
         n += 1
         if n > max_n:
             continue
         title = item.get("chatTitle") or "Telegram"
         kind = item.get("kind") or "message"
         author = item.get("from") or ""
-        text = (item.get("text") or "").strip()
+        from_id = str(item.get("fromId") or "").strip()
+        chat_id = str(item.get("chatId") or "").strip()
+        message_id = item.get("messageId")
         log(f"TELEGRAM_EVENT {uid} {title} {kind}")
-        lines = [f"Telegram ({title}): новый {kind}."]
-        if author:
-            lines.append(f"От: @{author}" if not author.startswith("@") else f"От: {author}")
-        if text:
+
+        if kind == "channel_post" and not from_id:
+            lines = [f"Telegram ({title}): новый {kind}."]
+            if author:
+                lines.append(
+                    f"От: @{author}" if not str(author).startswith("@") else f"От: {author}"
+                )
             lines.append(text[:400])
-        send_chat("\n".join(lines))
+            send_chat("\n".join(lines))
+            continue
+
+        if not auto:
+            incoming = (
+                f"Telegram: новое сообщение от @{author or 'собеседник'} "
+                f"({kind}): {text[:180]}"
+            )
+            send_chat(incoming)
+            log("TELEGRAM_SECRETARY_REPLY ok=false auto=0")
+            continue
+
+        draft, first_intro = compose_telegram_reply(or_key, models, item)
+        peer = from_id or chat_id
+        cmd = ["--cmd", "telegram-send", "--channel", chat_id, "--text", draft]
+        if message_id is not None and str(message_id) != "":
+            cmd.extend(["--parent", str(message_id)])
+        posted = youtube_agent_cmd(cmd, timeout=40) if chat_id else {"ok": False, "error": "no chatId"}
+        ok = bool(posted.get("ok"))
+        log(
+            f"TELEGRAM_SECRETARY_REPLY ok={ok} first_intro={first_intro} "
+            f"chat={chat_id} parent={message_id}"
+        )
+        if ok and qd is not None and peer:
+            qd.mark_introduced(
+                "telegram",
+                peer,
+                display_name=author or None,
+                meta={
+                    "lastMessageId": message_id,
+                    "chatId": chat_id,
+                    "kind": kind,
+                    "via": "secretary-bridge",
+                },
+            )
+        incoming = (
+            f"Telegram: новое сообщение от @{author or 'собеседник'} "
+            f"({kind}): {text[:180]}"
+        )
+        send_chat(incoming)
+        if ok:
+            send_chat(
+                f"Telegram: {'познакомилась и ' if first_intro else ''}"
+                f"ответила @{author or 'собеседник'} ({kind})."
+            )
+        else:
+            log(f"TELEGRAM_REPLY_FAIL {posted.get('error')}")
     st["telegram_seen_ids"] = list(seen_set)[-400:]
     save_state(st)
 
@@ -2536,7 +2675,7 @@ def main() -> None:
         except Exception as e:
             log(f"MAIL_LOOP_ERR {e}")
         try:
-            process_telegram_events(st)
+            process_telegram_events(st, or_key, models)
         except Exception as e:
             log(f"TELEGRAM_LOOP_ERR {e}")
         time.sleep(POLL_SEC)
