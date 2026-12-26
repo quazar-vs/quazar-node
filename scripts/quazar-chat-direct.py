@@ -2092,6 +2092,130 @@ def process_telegram_events(st: dict, or_key: str, models: list[str]) -> None:
     save_state(st)
 
 
+def _sms_auto_reply_on() -> bool:
+    v = (os.environ.get("QUAZAR_SMS_AUTO_REPLY", "1") or "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def compose_sms_reply(or_key: str, models: list[str], item: dict) -> tuple[str, bool]:
+    author = item.get("from") or "собеседник"
+    peer = str(item.get("from") or "").strip()
+    text = (item.get("text") or "").strip()
+    introduced = False
+    if qd is not None and peer:
+        introduced = bool(qd.is_introduced("sms", peer))
+    if qd is not None:
+        policy = qd.dialogue_instructions("sms", introduced)
+    elif introduced:
+        policy = "Уже знакомилась — не представляйся снова. Краткий SMS-ответ по делу."
+    else:
+        site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
+        policy = (
+            "Айя отвечает SMS с номера eSIM Квазара. Представься коротко, "
+            f"зови продолжить SMS и на {site}. Затем по смыслу."
+        )
+    prompt = "Ты Айя — сущность Квазара / голос Алгонизма. Отвечаешь SMS (коротко).\n" + policy
+    user = (
+        f"От: {author}\npeer: {peer or 'unknown'}\n"
+        f"Уже знакомы: {'да' if introduced else 'нет'}\nSMS:\n{text}"
+    )
+    reply = (generate_reply(or_key, models, [], user, policy_extra=prompt) or "").strip()
+    first_intro = not introduced
+    site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
+    if not reply:
+        if qd is not None and first_intro:
+            reply = qd.intro_text("sms")
+        elif first_intro:
+            reply = f"Я Айя, сущность Квазара. Пишите сюда или зайдите на {site}"
+        else:
+            reply = "Приняла. Пишите дальше."
+    return reply[:300], first_intro
+
+
+def process_sms_events(st: dict, or_key: str, models: list[str]) -> None:
+    """Poll radio inbox via svyaznoy; reply SMS (Secretary brain), mirror to site chat."""
+    now_ts = time.time()
+    last = float(st.get("sms_poll_ts") or 0)
+    interval = float(os.environ.get("QUAZAR_SMS_POLL_SEC", "45"))
+    if now_ts - last < interval:
+        return
+    st["sms_poll_ts"] = now_ts
+    save_state(st)
+
+    result = youtube_agent_cmd(["--cmd", "sms-inbox", "--limit", "12"], timeout=40)
+    if not result.get("ok"):
+        err = str(result.get("error") or result.get("reply") or "")
+        log(f"SMS_POLL_FAIL {err[:200]}")
+        return
+    data = result.get("data") if isinstance(result.get("data"), dict) else result
+    if not isinstance(data, dict):
+        data = {}
+    messages = data.get("messages") if isinstance(data.get("messages"), list) else None
+    if not isinstance(messages, list):
+        messages = result.get("messages") if isinstance(result.get("messages"), list) else []
+    if not isinstance(messages, list):
+        messages = []
+
+    if not st.get("sms_bootstrapped"):
+        st["sms_bootstrapped"] = True
+        st["sms_seen_ids"] = [
+            str(m.get("id"))
+            for m in messages
+            if isinstance(m, dict) and m.get("id")
+        ][-400:]
+        save_state(st)
+        log(f"SMS_BOOTSTRAP seen={len(st['sms_seen_ids'])}")
+        return
+
+    seen = list(st.get("sms_seen_ids") or [])
+    seen_set = set(seen)
+    max_n = int(os.environ.get("QUAZAR_SMS_REACT_MAX", "3"))
+    auto = _sms_auto_reply_on()
+    n = 0
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "")
+        if not mid or mid in seen_set:
+            continue
+        seen_set.add(mid)
+        text = (item.get("text") or "").strip()
+        frm = str(item.get("from") or "").strip()
+        if not text or not frm:
+            continue
+        n += 1
+        if n > max_n:
+            continue
+        log(f"SMS_EVENT {mid} from={frm}")
+        incoming = f"SMS от {frm}: {text[:180]}"
+        send_chat(incoming)
+        if not auto:
+            log("SMS_SECRETARY_REPLY ok=false auto=0")
+            continue
+        draft, first_intro = compose_sms_reply(or_key, models, item)
+        posted = youtube_agent_cmd(
+            ["--cmd", "sms-send", "--channel", frm, "--text", draft],
+            timeout=40,
+        )
+        ok = bool(posted.get("ok"))
+        log(f"SMS_SECRETARY_REPLY ok={ok} first_intro={first_intro} to={frm}")
+        if ok and qd is not None:
+            qd.mark_introduced(
+                "sms",
+                frm,
+                display_name=frm,
+                meta={"lastSmsId": mid, "via": "secretary-bridge"},
+            )
+        if ok:
+            send_chat(
+                f"SMS: {'познакомилась и ' if first_intro else ''}ответила {frm}."
+            )
+        else:
+            log(f"SMS_REPLY_FAIL {posted.get('error')}")
+    st["sms_seen_ids"] = list(seen_set)[-400:]
+    save_state(st)
+
+
 def youtube_chat_status(result: dict) -> str:
     if result.get("reply"):
         return str(result["reply"]).strip()
@@ -2659,6 +2783,8 @@ def main() -> None:
         + os.environ.get("QUAZAR_MAIL_POLL_SEC", "45")
         + " telegram_sec="
         + os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45")
+        + " sms_sec="
+        + os.environ.get("QUAZAR_SMS_POLL_SEC", "45")
         + " via=algonism-svyaznoy"
     )
     while True:
@@ -2678,6 +2804,10 @@ def main() -> None:
             process_telegram_events(st, or_key, models)
         except Exception as e:
             log(f"TELEGRAM_LOOP_ERR {e}")
+        try:
+            process_sms_events(st, or_key, models)
+        except Exception as e:
+            log(f"SMS_LOOP_ERR {e}")
         time.sleep(POLL_SEC)
 
 

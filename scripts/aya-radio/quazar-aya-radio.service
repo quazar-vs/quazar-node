@@ -1,0 +1,18 @@
+[Unit]
+Description=Quazar Aya radio hub (phone eSIM → VPS brain)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/quazar/scripts/aya-radio/hub.py
+Restart=always
+RestartSec=3
+Environment=QUAZAR_SVYAZNOY_HOME=/var/lib/quazar/svyaznoy
+Environment=QUAZAR_RADIO_ENV=/var/lib/quazar/svyaznoy/radio.env
+EnvironmentFile=-/var/lib/quazar/svyaznoy/radio.env
+WorkingDirectory=/opt/quazar/scripts/aya-radio
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

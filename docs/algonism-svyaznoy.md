@@ -46,6 +46,9 @@ YouTube — **одна из подсистем** связного, не его �
   google_token-quazardr.json       # OAuth второго ящика (НЕ в git)
   telegram.env.example             # шаблон бота канала (в git)
   telegram.env                     # TELEGRAM_BOT_TOKEN (НЕ в git; chmod 600)
+  radio.env.example                # шаблон RADIO_TOKEN (в git)
+  radio.env                        # RADIO_TOKEN телефона-радио (НЕ в git; chmod 600)
+  radio/                           # heartbeat.json, inbox/, outbox/
 ```
 
 ### YouTube (credentials связного)
@@ -216,6 +219,18 @@ algonism-svyaznoy --cmd telegram-updates --limit 12
 ```
 
 Цикл Секретаря (`quazar-chat-direct`) поллит `telegram-updates` каждые `QUAZAR_TELEGRAM_POLL_SEC` (45 с). При `QUAZAR_TELEGRAM_AUTO_REPLY=1` (по умолчанию) отвечает в канал через связного и кратко зеркалит в чат узла. Анонимный `channel_post` без `fromId` — только в чат сайта, без ответа в Telegram. Без `telegram.env` наблюдение тихо пропускается. Не рестартовать Секретаря, пока файла с токеном нет.
+
+---
+
+## Радио / SMS (eSIM на телефоне)
+
+eSIM нельзя поставить на VPS. Телефон Айи = радио, хаб `quazar-aya-radio` = мозг на loopback. См. `docs/aya-radio.md`.
+
+```bash
+algonism-svyaznoy --cmd radio-status
+algonism-svyaznoy --cmd sms-inbox --limit 12
+algonism-svyaznoy --cmd sms-send --channel +7… --text "…"
+```
 
 ---
 

@@ -9,6 +9,7 @@ data/gmail_oauth.json.tmp
 coinex-bot.env
 agent/.env
 agent/state.json
+scripts/aya-radio/radio.env
 *.backup
 *.save
 .cursorrules

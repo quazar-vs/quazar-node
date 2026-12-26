@@ -13,9 +13,10 @@ Commands:
   --cmd usefulness|resolve-handle
   --cmd mail-status|mail-inbox
   --cmd telegram-status|telegram-updates|telegram-send
+  --cmd radio-status|sms-inbox|sms-send
   --cmd reply --parent <topLevelCommentId> --text "..."
   --cmd pending [--channel UC…] [--bootstrap]
-  natural language for status/comments/pending/mail/telegram
+  natural language for status/comments/pending/mail/telegram/sms
 
 Env:
   HERMES_HOME / QUAZAR_YOUTUBE_HOME = /var/lib/quazar/youtube
@@ -29,6 +30,7 @@ Env:
   extra IMAP: svyaznoy/email-<local>.env
   extra OAuth: svyaznoy/google_token-<local>.json
   Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+  Radio/SMS: /var/lib/quazar/svyaznoy/radio.env (RADIO_TOKEN); data in svyaznoy/radio/
 """
 from __future__ import annotations
 
@@ -105,6 +107,13 @@ TELEGRAM_STATE = Path(
         str(SVYAZNOY_HOME / "telegram_bridge_state.json"),
     )
 )
+RADIO_DIR = Path(
+    os.environ.get("QUAZAR_RADIO_DIR", str(SVYAZNOY_HOME / "radio"))
+)
+RADIO_INBOX = RADIO_DIR / "inbox"
+RADIO_OUTBOX = RADIO_DIR / "outbox"
+RADIO_HEARTBEAT = RADIO_DIR / "heartbeat.json"
+RADIO_ONLINE_SEC = int(os.environ.get("QUAZAR_RADIO_ONLINE_SEC", "120"))
 
 
 def configured_channel_id() -> str:
@@ -2045,6 +2054,117 @@ def cmd_telegram_send(text: str, chat_id: str = "", reply_to: str = "") -> dict:
         return {"ok": False, "cmd": "telegram-send", "error": str(e)[:300]}
 
 
+def _ensure_radio_dirs() -> None:
+    RADIO_INBOX.mkdir(parents=True, exist_ok=True)
+    RADIO_OUTBOX.mkdir(parents=True, exist_ok=True)
+    (RADIO_DIR / "done").mkdir(parents=True, exist_ok=True)
+
+
+def _read_json_file(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def cmd_radio_status() -> dict:
+    _ensure_radio_dirs()
+    hb = _read_json_file(RADIO_HEARTBEAT)
+    age: int | None = None
+    if hb:
+        ts = str(hb.get("receivedAt") or hb.get("ts") or "")
+        if ts:
+            try:
+                dt = datetime.strptime(ts.replace("Z", ""), "%Y-%m-%dT%H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                )
+                age = int((datetime.now(timezone.utc) - dt).total_seconds())
+            except ValueError:
+                age = None
+    online = age is not None and 0 <= age <= RADIO_ONLINE_SEC
+    inbox_n = len(list(RADIO_INBOX.glob("*.json")))
+    outbox_n = len(list(RADIO_OUTBOX.glob("*.json")))
+    reply = (
+        f"Радио Айи: телефон онлайн (heartbeat {age} с назад)."
+        if online
+        else "Радио Айи: телефон офлайн (нет свежего heartbeat)."
+    )
+    return {
+        "ok": True,
+        "cmd": "radio-status",
+        "online": online,
+        "ageSec": age,
+        "inbox": inbox_n,
+        "outbox": outbox_n,
+        "path": str(RADIO_DIR),
+        "reply": reply,
+    }
+
+
+def cmd_sms_inbox(limit: int = 12) -> dict:
+    _ensure_radio_dirs()
+    files = sorted(
+        RADIO_INBOX.glob("*.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    cap = max(1, min(int(limit or 12), 50))
+    messages: list[dict] = []
+    for f in files[:cap]:
+        obj = _read_json_file(f) or {}
+        messages.append(
+            {
+                "id": str(obj.get("id") or f.stem),
+                "from": str(obj.get("from") or obj.get("number") or ""),
+                "text": str(obj.get("text") or obj.get("body") or ""),
+                "date": obj.get("date") or obj.get("receivedAt"),
+            }
+        )
+    return {
+        "ok": True,
+        "cmd": "sms-inbox",
+        "messages": messages,
+        "count": len(messages),
+        "reply": (
+            f"SMS: входящих — **{len(messages)}**."
+            if messages
+            else "SMS: входящих нет."
+        ),
+    }
+
+
+def cmd_sms_send(text: str, number: str = "") -> dict:
+    _ensure_radio_dirs()
+    to = (number or "").strip()
+    body = (text or "").strip()
+    if not to:
+        return {"ok": False, "cmd": "sms-send", "error": "нужен номер --channel"}
+    if not body:
+        return {"ok": False, "cmd": "sms-send", "error": "пустой текст"}
+    job_id = hashlib.sha256(f"{to}:{body}:{now_iso()}".encode("utf-8")).hexdigest()[:16]
+    job = {
+        "id": job_id,
+        "type": "sms",
+        "to": to,
+        "text": body[:1600],
+        "createdAt": now_iso(),
+    }
+    dest = RADIO_OUTBOX / f"{job_id}.json"
+    tmp = dest.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(dest)
+    return {
+        "ok": True,
+        "cmd": "sms-send",
+        "id": job_id,
+        "to": to,
+        "reply": f"SMS: в outbox для {to} (ждёт радио).",
+    }
+
+
 def detect_cmd(text: str) -> str:
     low = (text or "").lower().replace("ё", "е")
     if any(
@@ -2064,6 +2184,12 @@ def detect_cmd(text: str) -> str:
         if any(k in low for k in ("статус", "status", "бот")):
             return "telegram-status"
         return "telegram-updates"
+    if any(k in low for k in ("радио", "radio-status", "esim", "e-sim")):
+        return "radio-status"
+    if any(k in low for k in ("смс", "sms-inbox", "sms inbox", "входящ смс")):
+        return "sms-inbox"
+    if any(k in low for k in ("sms-send", "отправь смс", "отправь sms")):
+        return "sms-send"
     if any(
         k in low
         for k in (
@@ -2130,6 +2256,7 @@ def format_reply(cmd: str, data: dict) -> str:
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
             "(все выданные ящики: algonizmail, quazardr, …). "
             "Telegram — telegram-status, telegram-updates, telegram-send. "
+            "Радио/SMS — radio-status, sms-inbox, sms-send. "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
@@ -2139,7 +2266,7 @@ def format_reply(cmd: str, data: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="algonism-svyaznoy",
-        description="Алгонизм-связной — внешние каналы (YouTube + mail + Telegram); "
+        description="Алгонизм-связной — внешние каналы (YouTube + mail + Telegram + SMS/radio); "
         "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее.",
     )
     ap.add_argument("text", nargs="*")
@@ -2161,6 +2288,9 @@ def main() -> int:
             "telegram-status",
             "telegram-updates",
             "telegram-send",
+            "radio-status",
+            "sms-inbox",
+            "sms-send",
             "usefulness",
             "resolve-handle",
         ],
@@ -2197,6 +2327,12 @@ def main() -> int:
         data = cmd_telegram_updates(limit=args.limit)
     elif cmd == "telegram-send":
         data = cmd_telegram_send(args.reply_text, args.channel, args.parent)
+    elif cmd == "radio-status":
+        data = cmd_radio_status()
+    elif cmd == "sms-inbox":
+        data = cmd_sms_inbox(limit=args.limit)
+    elif cmd == "sms-send":
+        data = cmd_sms_send(args.reply_text, args.channel)
     elif cmd == "usefulness":
         data = cmd_usefulness()
     elif cmd == "resolve-handle":
