@@ -2,9 +2,9 @@
 //! uses (email → email, site/app chat → chat, YouTube comments → YouTube comments).
 //!
 //! Channels: Chat (site/app, system bot in the chat room), Email (SMTP), YouTube
-//! (svyaznoy reply), Telegram (svyaznoy send), SMS (svyaznoy radio/eSIM). The brain
-//! generates the reply; this skill routes it back through the originating channel
-//! and records the conversation outcome (experience).
+//! (svyaznoy reply), Telegram (svyaznoy send). The brain generates the reply; this
+//! skill routes it back through the originating channel and records the conversation
+//! outcome (experience).
 
 use axum::{
     extract::{Extension, Path, State},
@@ -31,8 +31,6 @@ pub enum Channel {
     YouTube,
     /// Telegram channel / bot chat given to Aiya.
     Telegram,
-    /// SMS via Aya's phone eSIM (radio hub / svyaznoy sms-send).
-    Sms,
 }
 
 impl Channel {
@@ -42,7 +40,6 @@ impl Channel {
             Channel::Email => "email",
             Channel::YouTube => "youtube",
             Channel::Telegram => "telegram",
-            Channel::Sms => "sms",
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
@@ -51,7 +48,6 @@ impl Channel {
             "email" | "mail" | "почта" => Some(Channel::Email),
             "youtube" | "comment" | "comments" => Some(Channel::YouTube),
             "telegram" | "tg" | "телеграм" | "телеграмм" => Some(Channel::Telegram),
-            "sms" | "смс" | "телефон" => Some(Channel::Sms),
             _ => None,
         }
     }
@@ -158,28 +154,6 @@ pub async fn notify_citizen(
                 return Err("не удалось отправить в Telegram".into());
             }
             Ok("telegram")
-        }
-        Channel::Sms => {
-            let number = reply_target.filter(|s| !s.is_empty()).ok_or(
-                "нужен номер телефона (reply_target) для SMS",
-            )?;
-            let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")
-                .or_else(|_| std::env::var("QUAZAR_YOUTUBE_AGENT"))
-                .unwrap_or_else(|_| "algonism-svyaznoy".to_string());
-            let out = tokio::process::Command::new(agent)
-                .arg("--cmd")
-                .arg("sms-send")
-                .arg("--channel")
-                .arg(number)
-                .arg("--text")
-                .arg(message)
-                .output()
-                .await
-                .map_err(|e| format!("sms: {e}"))?;
-            if !out.status.success() {
-                return Err("не удалось поставить SMS в outbox радио".into());
-            }
-            Ok("sms")
         }
     }
 }

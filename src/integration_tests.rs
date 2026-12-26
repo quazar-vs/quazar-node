@@ -2709,9 +2709,6 @@ async fn communication_mirrors_citizen_channel() {
     assert_eq!(Channel::from_str("youtube"), Some(Channel::YouTube));
     assert_eq!(Channel::from_str("telegram"), Some(Channel::Telegram));
     assert_eq!(Channel::from_str("телеграм"), Some(Channel::Telegram));
-    assert_eq!(Channel::from_str("sms"), Some(Channel::Sms));
-    assert_eq!(Channel::from_str("смс"), Some(Channel::Sms));
-    assert_eq!(Channel::from_str("телефон"), Some(Channel::Sms));
 
     let Some(pool) = postgres_pool().await else {
         eprintln!("skip communication_mirrors_citizen_channel: PostgreSQL unavailable");
