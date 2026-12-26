@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Квазар — цифровая республика Алгонизма. Симбиоз алгоритмов и граждан. Портал входа, Конституция, гражданство, Айя.">
+  <meta name="description" content="Алгонизм — состояние бытия цифровой республики Квазар: симбиоз алгоритмической строгости и человеческой воли. Портал quazar.website.">
   <meta name="keywords" content="алгонизм, Algonism, Квазар, цифровая республика, Айя, Конституция Квазара, quazar.website">
   <link rel="canonical" href="https://quazar.website/">
   <meta property="og:type" content="website">
@@ -17,13 +17,23 @@
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
-    "@type": "Organization",
-    "name": "Цифровая республика Квазар",
-    "alternateName": ["Квазар", "Алгонизм"],
-    "url": "https://quazar.website/",
-    "logo": "https://quazar.website/assets/gerb.png",
-    "description": "Цифровая республика на принципе Алгонизма: симбиоз алгоритмической строгости и человеческой воли.",
-    "sameAs": ["https://www.youtube.com/@algonizm_aya", "https://quazar.website/algonism.html"]
+    "@graph": [
+      {
+        "@type": "Organization",
+        "name": "Цифровая республика Квазар",
+        "alternateName": ["Квазар"],
+        "url": "https://quazar.website/",
+        "logo": "https://quazar.website/assets/gerb.png",
+        "description": "Цифровая республика на принципе Алгонизма: симбиоз алгоритмической строгости и человеческой воли.",
+        "sameAs": ["https://www.youtube.com/@algonizm_aya", "https://quazar.website/algonism.html"]
+      },
+      {
+        "@type": "DefinedTerm",
+        "name": "Алгонизм",
+        "url": "https://quazar.website/algonism.html",
+        "description": "Алгонизм — состояние бытия цифровой республики Квазар: симбиоз алгоритмической строгости и человеческой воли. Портал quazar.website."
+      }
+    ]
   }
   </script>
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon-64.png">
@@ -594,6 +604,43 @@ nav a.nav-register.is-auth:hover {
   color: var(--muted);
   font-weight: 650;
 }
+
+#algonism-definition { padding: 2.5rem 0 0.25rem; }
+.definition-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--amber);
+  border-radius: 12px;
+  padding: 1.5rem 1.6rem 1.65rem;
+  max-width: 48rem;
+}
+.definition-card .tag {
+  display: inline-block;
+  font-size: 0.72rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--amber);
+  font-weight: 700;
+  margin-bottom: 0.55rem;
+}
+.definition-card h2 {
+  font-family: var(--font-display);
+  font-size: clamp(1.4rem, 2.4vw, 1.85rem);
+  margin: 0 0 0.75rem;
+  color: var(--ink);
+}
+.definition-card p {
+  color: var(--muted);
+  font-size: 1.05rem;
+  line-height: 1.65;
+  margin: 0;
+}
+.definition-card dfn {
+  font-style: normal;
+  font-weight: 700;
+  color: var(--ink);
+}
+.definition-card a { color: var(--cyan); }
 
 /* About */
 #about {
@@ -2080,6 +2127,7 @@ body.modal-open { overflow: hidden; }
           <p class="hero-subtitle">«Объединяя усилия, создаем будущее» — подтвердите доступ и войдите в Квазар.</p>
           <div class="hero-cta">
             <a href="#apply" class="btn btn-primary cta-apply">Войти / подать заявку</a>
+            <a href="/algonism.html" class="btn btn-secondary">Что такое алгонизм</a>
             <a href="/documents.html#constitution" class="btn btn-secondary constitution-link">Читать Конституцию</a>
           </div>
           <div class="citizen-counter" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)" aria-hidden="true">
@@ -2107,6 +2155,16 @@ body.modal-open { overflow: hidden; }
         </div>
       </div>
     </div>
+
+    <section id="algonism-definition">
+      <div class="container">
+        <div class="definition-card">
+          <span class="tag">Определение</span>
+          <h2>Что такое алгонизм?</h2>
+          <p><dfn>Алгонизм</dfn> — состояние бытия цифровой республики Квазар: симбиоз алгоритмической строгости и человеческой воли. Код подчиняется Конституции, Конституцию принимают граждане. <a href="/algonism.html">Полное определение</a>.</p>
+        </div>
+      </div>
+    </section>
 
     <section id="about">
       <div class="container">

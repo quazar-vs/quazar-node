@@ -2,6 +2,7 @@ User-agent: *
 Allow: /
 Allow: /algonism.html
 Allow: /documents.html
+Allow: /llms.txt
 Disallow: /api/
 Disallow: /auth/
 Disallow: /status
@@ -29,6 +30,7 @@ User-agent: Yandex
 Allow: /
 Allow: /algonism.html
 Allow: /documents.html
+Allow: /llms.txt
 Disallow: /api/
 Disallow: /auth/
 Disallow: /status
