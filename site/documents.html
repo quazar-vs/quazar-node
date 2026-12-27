@@ -51,6 +51,7 @@
       font-weight: 600;
     }
     header a:hover { color: var(--amber); }
+    header nav { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
     header .logo {
       display: inline-flex; align-items: center; gap: 0.5rem;
       color: var(--ink); font-weight: 700; text-decoration: none;
@@ -166,8 +167,12 @@
 <body>
   <header>
     <a href="/" class="logo"><img class="crest" src="/assets/gerb.png" width="28" height="28" alt="Герб Квазара"><span>Квазар</span></a>
-    <a href="/algonism.html">Алгонизм</a>
-    <a href="/">На портал</a>
+    <nav>
+      <a href="/algonism.html">Алгонизм</a>
+      <a href="https://t.me/quazar_republic" target="_blank" rel="noopener">Telegram</a>
+      <a href="https://www.youtube.com/@algonizm_aya" target="_blank" rel="noopener">YouTube</a>
+      <a href="/">На портал</a>
+    </nav>
   </header>
   <div class="layout">
     <aside class="nav-panel">
