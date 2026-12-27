@@ -1980,6 +1980,8 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
                 "chatType": chat.get("type") or "",
                 "chatTitle": chat.get("title") or chat.get("username") or chat_id,
                 "from": (frm.get("username") or frm.get("first_name") or ""),
+                "fromUsername": frm.get("username") or "",
+                "fromFirstName": frm.get("first_name") or "",
                 "fromId": str(from_id) if from_id is not None else "",
                 "isBot": is_bot,
                 "text": text,

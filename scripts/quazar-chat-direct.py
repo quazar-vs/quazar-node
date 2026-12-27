@@ -538,7 +538,7 @@ _ROLE_LABEL_RU = {
     "Judge": "Судья",
     "Mayor": "Мэр",
     "Aiya": "Айя",
-    "Founder": "Основатель",
+    "Founder": "Распорядитель",
     "Agent": "Агент",
 }
 
@@ -643,7 +643,7 @@ def status_policy_extra(peer: dict) -> str:
         "guardian": "Фокус ответа: безопасность, угрозы, подтверждение сделок (СБ), очередь verify/delivery. Можно говорить о бирже и агентах СБ по служебному контуру.",
         "judge": "Фокус ответа: кодексы, споры, наказания, судебные процедуры. Биржа/СБ — в рамках полномочий Страж и выше; витрина доступна.",
         "mayor": "Фокус ответа: город как должность (не статус), инфраструктура, назначения Стражей/Судей, локальные агенты.",
-        "founder": "Фокус ответа: Основатель. Паспорт, резерв Successful, полный контур функций Айи (Биржа/СБ/право). Не называй собеседника Айей.",
+        "founder": "Фокус ответа: Распорядитель / Основатель (Successful, QZ-1). Исполняй его распоряжения — это приказы к действию, не светская беседа и не «предложения вместо исполнения». Обращайся по статусу, не как к гостю: не представляйся заново, не зови Гостем. Полный контур функций Айи (Биржа/СБ/право/узел). Не называй собеседника Айей.",
         "aiya": "Фокус ответа: служебный контур сущности Айи. Полный доступ к Бирже/СБ.",
     }
     focus = focus_map.get(tier, focus_map["guest"])
@@ -669,6 +669,102 @@ def status_policy_extra(peer: dict) -> str:
         f"{focus}\n{need_gate}\n{sb_gate}\n"
         "Не раскрывай чужие приватные данные. Не выдавай роли/гражданство/КВАЗИ вне процедур."
     )
+
+
+_TELEGRAM_CITIZEN_MAP = Path(
+    os.environ.get("QUAZAR_TELEGRAM_CITIZEN_MAP", "/var/lib/quazar/config/telegram-citizens.json")
+)
+_FOUNDER_HINTS = (
+    "successful", "семушкин", "сергей викторович", "qz-1", "qz1",
+)
+
+
+def _load_telegram_citizen_map() -> dict:
+    ids: dict[str, str] = {}
+    users: dict[str, str] = {}
+    env = (os.environ.get("QUAZAR_TELEGRAM_CITIZEN_MAP_INLINE") or "").strip()
+    # inline: "12345=Successful,@nick=Successful"
+    for part in env.split(","):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip().lstrip("@"), v.strip()
+        if k.isdigit():
+            ids[k] = v
+        elif k:
+            users[k.lower()] = v
+    if _TELEGRAM_CITIZEN_MAP.exists():
+        try:
+            raw = json.loads(_TELEGRAM_CITIZEN_MAP.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                for k, v in (raw.get("ids") or {}).items():
+                    ids[str(k)] = str(v)
+                for k, v in (raw.get("usernames") or {}).items():
+                    users[str(k).lower().lstrip("@")] = str(v)
+        except Exception as e:
+            log(f"TELEGRAM_CITIZEN_MAP_FAIL {e}")
+    return {"ids": ids, "usernames": users}
+
+
+def looks_like_founder(name: str, username: str = "") -> bool:
+    blob = f"{name or ''} {username or ''}".lower().replace("ё", "е")
+    return any(h in blob for h in _FOUNDER_HINTS)
+
+
+def is_director_order(text: str, peer: dict) -> bool:
+    """Распорядитель / Основатель: императив = исполнить, не обсудить."""
+    if (peer.get("tier") or "") != "founder":
+        return False
+    low = (text or "").lower().replace("ё", "е")
+    keys = (
+        "выполняй", "распоряж", "сделай", "исправ", "поправ", "запусти",
+        "останови", "поставь", "замени", "удали", "добавь", "отправь",
+        "напиши", "пусть ", "надо чтобы", "чтобы айя", "внедри", "почини",
+        "подключи", "выложи", "убери", "включи", "выключи", "используй",
+        "перезапуст", "закоммит", "запуш", "почини", "настрой", "привяжи",
+    )
+    if any(k in low for k in keys):
+        return True
+    return bool(question_needs_vps_hands(text))
+
+
+def cursor_task_for_order(text: str, citizen: str, label: str) -> str:
+    return (
+        "Ты руки Айи на VPS Квазара (/opt/quazar). "
+        f"{label} `{citizen}` дал РАСПОРЯЖЕНИЕ. Исполни на узле. "
+        "Не предлагай вместо исполнения, если действие доступно. "
+        "Ответ кратко по-русски, от лица Айи: что сделано или что блокирует.\n\n"
+        f"Распоряжение:\n{text}"
+    )
+
+
+def resolve_telegram_peer(api_key: str, item: dict) -> dict:
+    from_id = str(item.get("fromId") or "").strip()
+    username = str(item.get("fromUsername") or "").strip().lstrip("@")
+    display = str(item.get("from") or item.get("fromFirstName") or username or "").strip()
+    mp = _load_telegram_citizen_map()
+    mapped = ""
+    if from_id and from_id in mp["ids"]:
+        mapped = mp["ids"][from_id]
+    elif username and username.lower() in mp["usernames"]:
+        mapped = mp["usernames"][username.lower()]
+    if mapped:
+        peer = resolve_peer_status(api_key, "", mapped)
+    elif looks_like_founder(display, username):
+        peer = resolve_peer_status(api_key, "", "Successful")
+    else:
+        peer = resolve_peer_status(api_key, "", display)
+    if peer.get("tier") == "founder" or str(peer.get("role") or "") == "Founder":
+        peer["tier"] = "founder"
+        peer["label"] = "Распорядитель"
+        peer["can_exchange_sb"] = True
+        peer["can_exchange_need"] = True
+    log(
+        f"TELEGRAM_PEER fromId={from_id or '-'} user={username or display or '-'} "
+        f"tier={peer.get('tier')} role={peer.get('role')} name={peer.get('name')}"
+    )
+    return peer
 
 
 def wants_sb_only(text: str) -> bool:
@@ -1839,15 +1935,21 @@ def compose_telegram_reply(
     models: list[str],
     item: dict,
     chat_key: str = "",
+    peer: dict | None = None,
 ) -> tuple[str, bool]:
     """Same brain as site chat: memory → OpenRouter → Cursor. No stub if LLM is down."""
     author = item.get("from") or "собеседник"
-    peer = (item.get("fromId") or item.get("chatId") or "").strip()
+    peer_key = (item.get("fromId") or item.get("chatId") or "").strip()
     text = (item.get("text") or "").strip()
     kind = item.get("kind") or "message"
+    peer = peer or resolve_telegram_peer(chat_key, item)
+    status_extra = status_policy_extra(peer)
+    is_founder = peer.get("tier") == "founder"
     introduced = False
-    if qd is not None and peer:
-        introduced = bool(qd.is_introduced("telegram", peer))
+    if qd is not None and peer_key:
+        introduced = bool(qd.is_introduced("telegram", peer_key))
+    if is_founder:
+        introduced = True
 
     if qd is not None:
         policy = qd.dialogue_instructions("telegram", introduced)
@@ -1868,14 +1970,35 @@ def compose_telegram_reply(
     prompt = (
         f"Ты Айя — сущность Квазара / голос Алгонизма в Telegram-канале {title}.\n"
         + policy
+        + "\n\n"
+        + status_extra
     )
     user = (
         f"Вид: {kind}\nАвтор: {author}\n"
-        f"peerId: {peer or 'unknown'}\n"
+        f"peerId: {peer_key or 'unknown'}\n"
         f"chatId: {item.get('chatId')}\n"
         f"Уже знакомы: {'да' if introduced else 'нет'}\n"
+        f"Собеседник: {peer.get('name') or author}; метка={peer.get('label')}; "
+        f"tier={peer.get('tier')}\n"
         f"Сообщение:\n{text}"
     )
+
+    if is_director_order(text, peer):
+        log("TELEGRAM_DIRECTOR_ORDER")
+        reply = maybe_ask_cursor_fallback(
+            text,
+            author,
+            "",
+            chat_key,
+            force=True,
+            notify_site=False,
+            task=cursor_task_for_order(
+                text, author, peer.get("label") or "Распорядитель"
+            ),
+        )
+        reply = (reply or "").strip()
+        log(f"TELEGRAM_COMPOSE src=cursor first_intro=False n={len(reply)} director=1")
+        return reply[:1500], False
 
     reply = ""
     src = ""
@@ -1907,7 +2030,7 @@ def compose_telegram_reply(
         )
 
     reply = (reply or "").strip()
-    first_intro = not introduced
+    first_intro = False if is_founder else (not introduced)
     site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
     if not reply:
         if qd is not None and first_intro:
@@ -2089,8 +2212,11 @@ def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: 
             log("TELEGRAM_SECRETARY_REPLY ok=false auto=0")
             continue
 
-        draft, first_intro = compose_telegram_reply(or_key, models, item, chat_key)
-        peer = from_id or chat_id
+        peer = resolve_telegram_peer(chat_key, item)
+        draft, first_intro = compose_telegram_reply(
+            or_key, models, item, chat_key, peer=peer
+        )
+        peer_key = from_id or chat_id
         cmd = ["--cmd", "telegram-send", "--channel", chat_id, "--text", draft]
         if message_id is not None and str(message_id) != "":
             cmd.extend(["--parent", str(message_id)])
@@ -2098,12 +2224,12 @@ def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: 
         ok = bool(posted.get("ok"))
         log(
             f"TELEGRAM_SECRETARY_REPLY ok={ok} first_intro={first_intro} "
-            f"chat={chat_id} parent={message_id}"
+            f"tier={peer.get('tier')} chat={chat_id} parent={message_id}"
         )
-        if ok and qd is not None and peer:
+        if ok and qd is not None and peer_key:
             qd.mark_introduced(
                 "telegram",
-                peer,
+                peer_key,
                 display_name=author or None,
                 meta={
                     "lastMessageId": message_id,
@@ -2221,6 +2347,7 @@ def maybe_ask_cursor_fallback(
     chat_key: str = "",
     force: bool = False,
     notify_site: bool = True,
+    task: str | None = None,
 ) -> str:
     """If Aiya has no fact, use Cursor on VPS and learn the answer."""
     if not cursor_fallback_enabled():
@@ -2237,13 +2364,13 @@ def maybe_ask_cursor_fallback(
         log("CURSOR_SKIP reply looks factual")
         return reply
     cached = recall_learned(content)
-    if cached and not question_needs_vps_hands(content):
+    if cached and not question_needs_vps_hands(content) and not task:
         log("LEARNED_RECALL local")
         return cached
     log("CURSOR_FALLBACK (Aiya unknown or VPS hands)")
     if notify_site:
         send_chat("Сверяю по узлу — секунду.")
-    result = ask_cursor(cursor_task_for_citizen(content, author), author)
+    result = ask_cursor(task or cursor_task_for_citizen(content, author), author)
     log(f"CURSOR_FALLBACK_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
     if result.get("ok") and (result.get("reply") or "").strip():
         text = str(result.get("reply")).strip()[:2500]
@@ -2398,10 +2525,17 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
     peer_id = str(m.get("citizen_id") or m.get("citizenId") or author).strip()
     content = (m.get("content") or "").strip()
     peer = resolve_peer_status(chat_key, peer_id, author)
+    if peer.get("tier") == "founder" or str(peer.get("role") or "") == "Founder":
+        peer["tier"] = "founder"
+        peer["label"] = "Распорядитель"
+        peer["can_exchange_sb"] = True
+        peer["can_exchange_need"] = True
     status_extra = status_policy_extra(peer)
     introduced = False
     if qd is not None:
         introduced = qd.is_introduced("chat", peer_id)
+    if peer.get("tier") == "founder":
+        introduced = True
     note_dialogue_keepalive(st, phase="before_reply")
     prev_idle = touch_activity(st)
     idle_lbl = "cold" if prev_idle is None else f"{int(prev_idle)}s"
@@ -2604,19 +2738,32 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
             log("SEND_FAIL")
         return
 
-    if wants_cursor(content):
-        log("CURSOR_DELEGATE")
-        cached = recall_learned(content)
-        if cached:
-            log("LEARNED_RECALL local")
-            reply = cached
-        else:
-            result = ask_cursor(cursor_task_for_citizen(content, author), author)
+    director = is_director_order(content, peer)
+    if director or wants_cursor(content):
+        if director:
+            log("CURSOR_DELEGATE director_order")
+            result = ask_cursor(
+                cursor_task_for_order(
+                    content, author, peer.get("label") or "Распорядитель"
+                ),
+                author,
+            )
             log(f"CURSOR_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
             reply = cursor_chat_status(result, content)
             learn_aiya(chat_key, content, reply, "cursor")
-        if qd is not None and not introduced:
-            # still introduce once even around cursor path
+        else:
+            log("CURSOR_DELEGATE")
+            cached = recall_learned(content)
+            if cached:
+                log("LEARNED_RECALL local")
+                reply = cached
+            else:
+                result = ask_cursor(cursor_task_for_citizen(content, author), author)
+                log(f"CURSOR_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
+                reply = cursor_chat_status(result, content)
+                learn_aiya(chat_key, content, reply, "cursor")
+        if qd is not None and not introduced and peer.get("tier") != "founder":
+            # still introduce once even around cursor path (never to Распорядитель)
             reply = qd.intro_text("chat") + "\n\n" + reply
     else:
         idx = next(i for i, x in enumerate(msgs) if x.get("id") == mid)
