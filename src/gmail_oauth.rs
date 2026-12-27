@@ -252,6 +252,19 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 async fn exchange_code(code: &str) -> Result<(String, Option<String>, u64), String> {
     let client_id = client_id().ok_or_else(|| "GOOGLE_OAUTH_CLIENT_ID не задан".to_string())?;
     let client_secret =
@@ -263,7 +276,7 @@ async fn exchange_code(code: &str) -> Result<(String, Option<String>, u64), Stri
         ("redirect_uri", &redirect_uri()),
         ("grant_type", "authorization_code"),
     ];
-    let resp = reqwest::Client::new()
+    let resp = http_client()?
         .post(TOKEN_URL)
         .form(&params)
         .send()
@@ -292,7 +305,7 @@ async fn refresh_access_token(refresh_token: &str) -> Result<(String, u64), Stri
         ("client_secret", client_secret.as_str()),
         ("grant_type", "refresh_token"),
     ];
-    let resp = reqwest::Client::new()
+    let resp = http_client()?
         .post(TOKEN_URL)
         .form(&params)
         .send()
@@ -335,7 +348,7 @@ async fn parse_token_response(
 }
 
 async fn profile_email(access_token: &str) -> Result<String, String> {
-    let resp = reqwest::Client::new()
+    let resp = http_client()?
         .get(USERINFO_URL)
         .bearer_auth(access_token)
         .send()
@@ -357,7 +370,7 @@ pub async fn send_rfc822(raw: &[u8]) -> Result<(), String> {
     let stored = read_token_file()?;
     let (access, _) = refresh_access_token(&stored.refresh_token).await?;
     let encoded = raw_gmail(raw);
-    let resp = reqwest::Client::new()
+    let resp = http_client()?
         .post(SEND_URL)
         .bearer_auth(&access)
         .json(&serde_json::json!({ "raw": encoded }))
@@ -383,7 +396,7 @@ pub async fn send_text(
     let stored = read_token_file_for_email(from_email)?;
     let (access, _) = refresh_access_token(&stored.refresh_token).await?;
     let encoded = raw_gmail(rfc822(from_name, from_email, to, subject, body).as_bytes());
-    let resp = reqwest::Client::new()
+    let resp = http_client()?
         .post(SEND_URL)
         .bearer_auth(&access)
         .json(&serde_json::json!({ "raw": encoded }))

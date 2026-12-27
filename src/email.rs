@@ -188,7 +188,7 @@ fn build_mailer(config: &SmtpConfig) -> Result<SmtpTransport, String> {
             .port(465)
             .tls(Tls::Wrapper(tls))
             .credentials(creds)
-            .timeout(Some(Duration::from_secs(20)))
+            .timeout(Some(Duration::from_secs(8)))
             .build())
     } else {
         // STARTTLS on 587 (and similar): use relay + Required TLS with optional insecure.
@@ -197,7 +197,7 @@ fn build_mailer(config: &SmtpConfig) -> Result<SmtpTransport, String> {
             .port(config.port)
             .tls(Tls::Required(tls))
             .credentials(creds)
-            .timeout(Some(Duration::from_secs(20)))
+            .timeout(Some(Duration::from_secs(8)))
             .build())
     }
 }
@@ -227,6 +227,11 @@ fn send_plain_email_blocking(
     subject: &str,
     body: String,
 ) -> Result<(), String> {
+    if config.app_password.trim().is_empty() {
+        return Err(
+            "SMTP-пароль пуст: письмо должно уходить через Gmail API, не через SMTP".to_string(),
+        );
+    }
     let email = Message::builder()
         .from(from_mailbox(config)?)
         .to(to_email
@@ -352,6 +357,7 @@ async fn send_plain_email(
     body: String,
 ) -> Result<(), String> {
     if crate::gmail_oauth::is_connected() {
+        tracing::info!(to = %to_email, via = "gmail_api", "sending email");
         return timeout(
             Duration::from_secs(25),
             send_via_oauth(config, to_email, subject, &body),
@@ -360,6 +366,11 @@ async fn send_plain_email(
         .map_err(|_| "Отправка письма через Google истекла по времени".to_string())?;
     }
 
+    if config.app_password.trim().is_empty() {
+        return Err("Нет Gmail OAuth и нет SMTP-пароля — письмо не отправлено".into());
+    }
+
+    tracing::info!(to = %to_email, via = "smtp", host = %config.host, "sending email");
     let config = config.clone();
     let to_email = to_email.to_string();
     let subject = subject.to_string();
@@ -375,12 +386,8 @@ async fn send_plain_email(
     .map_err(|e| format!("SMTP task failed: {e}"))?
 }
 
-fn send_verification_code_blocking(
-    config: &SmtpConfig,
-    to_email: &str,
-    code: &str,
-) -> Result<(), String> {
-    let body = format!(
+fn verification_code_body(config: &SmtpConfig, code: &str) -> String {
+    format!(
         "Здравствуйте!\n\n\
          Ваш код подтверждения регистрации в Квазаре: {code}\n\n\
          Код действителен 10 минут.\n\n\
@@ -390,12 +397,6 @@ fn send_verification_code_blocking(
          Если вы не запрашивали регистрацию — проигнорируйте это письмо.",
         from_name = config.from_name,
         from_email = config.user,
-    );
-    send_plain_email_blocking(
-        config,
-        to_email,
-        "Код подтверждения регистрации в Квазаре",
-        body,
     )
 }
 
@@ -404,22 +405,16 @@ pub async fn send_verification_code(
     to_email: &str,
     code: &str,
 ) -> Result<(), String> {
-    let config = config.clone();
-    let to_email = to_email.to_string();
-    let code = code.to_string();
-
-    timeout(
-        Duration::from_secs(25),
-        tokio::task::spawn_blocking(move || {
-            send_verification_code_blocking(&config, &to_email, &code)
-        }),
+    send_plain_email(
+        config,
+        to_email,
+        "Код подтверждения регистрации в Квазаре",
+        verification_code_body(config, code),
     )
     .await
-    .map_err(|_| "SMTP send timed out (check network or SMTP credentials)".to_string())?
-    .map_err(|e| format!("SMTP task failed: {e}"))?
 }
 
-fn send_citizenship_application_blocking(
+pub async fn send_citizenship_application(
     config: &SmtpConfig,
     to_email: &str,
     name: &str,
@@ -439,51 +434,16 @@ fn send_citizenship_application_blocking(
          --- КОНЕЦ ЗАЯВКИ ---",
         email = applicant_email,
     );
-    send_plain_email_blocking(
+    send_plain_email(
         config,
         to_email,
         "Новая заявка (кандидат, ждём вклад)",
         body,
     )
-}
-
-pub async fn send_citizenship_application(
-    config: &SmtpConfig,
-    to_email: &str,
-    name: &str,
-    applicant_email: &str,
-    reason: &str,
-    login: &str,
-    application_id: &str,
-) -> Result<(), String> {
-    let config = config.clone();
-    let to_email = to_email.to_string();
-    let name = name.to_string();
-    let applicant_email = applicant_email.to_string();
-    let reason = reason.to_string();
-    let login = login.to_string();
-    let application_id = application_id.to_string();
-
-    timeout(
-        Duration::from_secs(25),
-        tokio::task::spawn_blocking(move || {
-            send_citizenship_application_blocking(
-                &config,
-                &to_email,
-                &name,
-                &applicant_email,
-                &reason,
-                &login,
-                &application_id,
-            )
-        }),
-    )
     .await
-    .map_err(|_| "SMTP send timed out (check network or SMTP credentials)".to_string())?
-    .map_err(|e| format!("SMTP task failed: {e}"))?
 }
 
-fn send_mayor_street_application_blocking(
+pub async fn send_mayor_street_application(
     config: &SmtpConfig,
     to_email: &str,
     name: &str,
@@ -503,48 +463,13 @@ fn send_mayor_street_application_blocking(
         email = applicant_email,
         passport = passport_data,
     );
-    send_plain_email_blocking(
+    send_plain_email(
         config,
         to_email,
         "Новая заявка на мэрство Квазара",
         body,
     )
-}
-
-pub async fn send_mayor_street_application(
-    config: &SmtpConfig,
-    to_email: &str,
-    name: &str,
-    applicant_email: &str,
-    login: &str,
-    passport_data: &str,
-    reason: &str,
-) -> Result<(), String> {
-    let config = config.clone();
-    let to_email = to_email.to_string();
-    let name = name.to_string();
-    let applicant_email = applicant_email.to_string();
-    let login = login.to_string();
-    let passport_data = passport_data.to_string();
-    let reason = reason.to_string();
-
-    timeout(
-        Duration::from_secs(25),
-        tokio::task::spawn_blocking(move || {
-            send_mayor_street_application_blocking(
-                &config,
-                &to_email,
-                &name,
-                &applicant_email,
-                &login,
-                &passport_data,
-                &reason,
-            )
-        }),
-    )
     .await
-    .map_err(|_| "SMTP send timed out (check network or SMTP credentials)".to_string())?
-    .map_err(|e| format!("SMTP task failed: {e}"))?
 }
 
 pub async fn send_mayor_street_confirmation(
@@ -611,7 +536,7 @@ pub async fn send_citizenship_confirmation(
     Ok(())
 }
 
-fn send_citizenship_approval_blocking(
+pub async fn send_citizenship_approval(
     config: &SmtpConfig,
     to_email: &str,
     login: &str,
@@ -629,37 +554,16 @@ fn send_citizenship_approval_blocking(
         from_name = config.from_name,
         from_email = config.user,
     );
-    send_plain_email_blocking(
+    send_plain_email(
         config,
         to_email,
         "Ваша заявка на гражданство Квазара одобрена",
         body,
     )
-}
-
-pub async fn send_citizenship_approval(
-    config: &SmtpConfig,
-    to_email: &str,
-    login: &str,
-    api_key: &str,
-) -> Result<(), String> {
-    let config = config.clone();
-    let to_email = to_email.to_string();
-    let login = login.to_string();
-    let api_key = api_key.to_string();
-
-    timeout(
-        Duration::from_secs(25),
-        tokio::task::spawn_blocking(move || {
-            send_citizenship_approval_blocking(&config, &to_email, &login, &api_key)
-        }),
-    )
     .await
-    .map_err(|_| "SMTP send timed out (check network or SMTP credentials)".to_string())?
-    .map_err(|e| format!("SMTP task failed: {e}"))?
 }
 
-fn send_citizenship_rejection_blocking(
+pub async fn send_citizenship_rejection(
     config: &SmtpConfig,
     to_email: &str,
     reason: &str,
@@ -676,32 +580,13 @@ fn send_citizenship_rejection_blocking(
         from_name = config.from_name,
         from_email = config.user,
     );
-    send_plain_email_blocking(
+    send_plain_email(
         config,
         to_email,
         "Ваша заявка на гражданство Квазара отклонена",
         body,
     )
-}
-
-pub async fn send_citizenship_rejection(
-    config: &SmtpConfig,
-    to_email: &str,
-    reason: &str,
-) -> Result<(), String> {
-    let config = config.clone();
-    let to_email = to_email.to_string();
-    let reason = reason.to_string();
-
-    timeout(
-        Duration::from_secs(25),
-        tokio::task::spawn_blocking(move || {
-            send_citizenship_rejection_blocking(&config, &to_email, &reason)
-        }),
-    )
     .await
-    .map_err(|_| "SMTP send timed out (check network or SMTP credentials)".to_string())?
-    .map_err(|e| format!("SMTP task failed: {e}"))?
 }
 
 /// Email to citizen after mayor apply: instructions + installer wrapper attachment.
@@ -776,6 +661,39 @@ mod tests {
         std::env::remove_var("SMTP_USERNAME");
         std::env::remove_var("SMTP_PASSWORD");
         std::env::remove_var("SMTP_HOST");
+    }
+
+    #[test]
+    fn verification_code_body_contains_code() {
+        let cfg = SmtpConfig {
+            user: "algonizmail@gmail.com".to_string(),
+            username: "algonizmail@gmail.com".to_string(),
+            app_password: String::new(),
+            from_name: "Квазар".to_string(),
+            host: "smtp.gmail.com".to_string(),
+            port: 587,
+            tls_insecure: false,
+        };
+        let body = verification_code_body(&cfg, "123456");
+        assert!(body.contains("123456"));
+        assert!(body.contains("algonizmail@gmail.com"));
+        assert!(body.contains("10 минут"));
+    }
+
+    #[test]
+    fn smtp_empty_password_fails_fast() {
+        let cfg = SmtpConfig {
+            user: "algonizmail@gmail.com".to_string(),
+            username: "algonizmail@gmail.com".to_string(),
+            app_password: String::new(),
+            from_name: "Квазар".to_string(),
+            host: "smtp.gmail.com".to_string(),
+            port: 587,
+            tls_insecure: false,
+        };
+        let err = send_plain_email_blocking(&cfg, "to@example.com", "subj", "body".into())
+            .expect_err("empty password must not attempt SMTP");
+        assert!(err.contains("SMTP-пароль пуст"));
     }
 
     #[test]
