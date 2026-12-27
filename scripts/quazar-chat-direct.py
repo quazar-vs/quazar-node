@@ -1834,8 +1834,13 @@ def _telegram_auto_reply_on() -> bool:
     return v not in ("0", "false", "no", "off")
 
 
-def compose_telegram_reply(or_key: str, models: list[str], item: dict) -> tuple[str, bool]:
-    """Secretary brain: draft Telegram reply. Returns (text, first_intro)."""
+def compose_telegram_reply(
+    or_key: str,
+    models: list[str],
+    item: dict,
+    chat_key: str = "",
+) -> tuple[str, bool]:
+    """Same brain as site chat: memory → OpenRouter → Cursor. No stub if LLM is down."""
     author = item.get("from") or "собеседник"
     peer = (item.get("fromId") or item.get("chatId") or "").strip()
     text = (item.get("text") or "").strip()
@@ -1871,7 +1876,36 @@ def compose_telegram_reply(or_key: str, models: list[str], item: dict) -> tuple[
         f"Уже знакомы: {'да' if introduced else 'нет'}\n"
         f"Сообщение:\n{text}"
     )
-    reply = generate_reply(or_key, models, [], user, policy_extra=prompt)
+
+    reply = ""
+    src = ""
+    cached = recall_learned(text)
+    if cached:
+        log("TELEGRAM_LEARNED_RECALL")
+        reply = cached
+        src = "memory"
+    else:
+        reply, src = ask_aiya_answer(chat_key, text, policy_extra=prompt)
+        if reply:
+            log(f"TELEGRAM_AIYA_ANSWER source={src}")
+        else:
+            log("TELEGRAM_AIYA_ANSWER empty → OpenRouter")
+            reply = (generate_reply(or_key, models, [], user, policy_extra=prompt) or "").strip()
+            if reply:
+                src = "openrouter"
+
+    if not (reply or "").strip():
+        log("TELEGRAM_NO_REPLY_LLM → Cursor fallback")
+        reply = maybe_ask_cursor_fallback(
+            text, author, "", chat_key, force=True, notify_site=False
+        )
+        if reply:
+            src = "cursor"
+    else:
+        reply = maybe_ask_cursor_fallback(
+            text, author, reply, chat_key, notify_site=False
+        )
+
     reply = (reply or "").strip()
     first_intro = not introduced
     site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
@@ -1884,7 +1918,8 @@ def compose_telegram_reply(or_key: str, models: list[str], item: dict) -> tuple[
                 f"Можем говорить здесь, в канале. Сайт: {site}"
             )
         else:
-            reply = f"{author}, приняла. Продолжаем здесь."
+            reply = openrouter_unavailable_reply()
+        src = src or "fallback"
     elif first_intro and qd is not None:
         low = reply.lower()
         intro = qd.intro_text("telegram")
@@ -1892,6 +1927,7 @@ def compose_telegram_reply(or_key: str, models: list[str], item: dict) -> tuple[
             reply = intro + " " + reply
         elif site.split("//")[-1].split("/")[0] not in low and "quazar.website" not in low:
             reply = reply.rstrip() + f" Сайт: {site}"
+    log(f"TELEGRAM_COMPOSE src={src} first_intro={first_intro} n={len(reply)}")
     return reply[:900], first_intro
 
 
@@ -1967,7 +2003,7 @@ def process_mail_events(st: dict, chat_key: str) -> None:
     save_state(st)
 
 
-def process_telegram_events(st: dict, or_key: str, models: list[str]) -> None:
+def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: str = "") -> None:
     """Poll Telegram via svyaznoy; reply in the channel (Secretary brain), mirror to site chat."""
     now_ts = time.time()
     last = float(st.get("telegram_poll_ts") or 0)
@@ -2053,7 +2089,7 @@ def process_telegram_events(st: dict, or_key: str, models: list[str]) -> None:
             log("TELEGRAM_SECRETARY_REPLY ok=false auto=0")
             continue
 
-        draft, first_intro = compose_telegram_reply(or_key, models, item)
+        draft, first_intro = compose_telegram_reply(or_key, models, item, chat_key)
         peer = from_id or chat_id
         cmd = ["--cmd", "telegram-send", "--channel", chat_id, "--text", draft]
         if message_id is not None and str(message_id) != "":
@@ -2184,6 +2220,7 @@ def maybe_ask_cursor_fallback(
     reply: str,
     chat_key: str = "",
     force: bool = False,
+    notify_site: bool = True,
 ) -> str:
     """If Aiya has no fact, use Cursor on VPS and learn the answer."""
     if not cursor_fallback_enabled():
@@ -2204,7 +2241,8 @@ def maybe_ask_cursor_fallback(
         log("LEARNED_RECALL local")
         return cached
     log("CURSOR_FALLBACK (Aiya unknown or VPS hands)")
-    send_chat("Сверяю по узлу — секунду.")
+    if notify_site:
+        send_chat("Сверяю по узлу — секунду.")
     result = ask_cursor(cursor_task_for_citizen(content, author), author)
     log(f"CURSOR_FALLBACK_RESULT {json.dumps(result, ensure_ascii=False)[:220]}")
     if result.get("ok") and (result.get("reply") or "").strip():
@@ -2675,7 +2713,7 @@ def main() -> None:
         except Exception as e:
             log(f"MAIL_LOOP_ERR {e}")
         try:
-            process_telegram_events(st, or_key, models)
+            process_telegram_events(st, or_key, models, chat_key)
         except Exception as e:
             log(f"TELEGRAM_LOOP_ERR {e}")
         time.sleep(POLL_SEC)
