@@ -160,6 +160,8 @@ algonism-svyaznoy --cmd pending --bootstrap
 algonism-svyaznoy --cmd reply --parent <id> --text "…"
 algonism-svyaznoy --cmd scopes
 algonism-svyaznoy --cmd channels-status
+algonism-svyaznoy --cmd video-update --parent VIDEO_ID --text "…" [--handle TITLE]
+algonism-svyaznoy --cmd pending-actions
 ```
 
 ### Реестр каналов (не забывать)
@@ -169,7 +171,10 @@ algonism-svyaznoy --cmd channels-status
 - файл: `/var/lib/quazar/svyaznoy/channels-registry.json` (chmod 600; только добавлять, никогда не удалять);
 - YouTube + Telegram + почта; seed + `YOUTUBE_CHANNEL_ID(S)` + `ALGONISM_MAILBOXES` + `/etc/quazar/youtube-channel.env`;
 - `--cmd channels-status` обходит реестр **всеми** найденными `google_token*.json` (не `.bak`);
-- Секретарь зовёт это раз в `QUAZAR_CHANNELS_CHECK_SEC` (по умолчанию 1800 с), пишет `CHANNELS_ACCESS` в лог; в чат сайта — только если статус **ухудшился** (`ok` → `lost`).
+- `lastAccess` / `boundTokenSlot` (имя файла ключа, не тело токена) запоминаются в `youtube[]`;
+- `--cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]`: `videos.list` → владелец канала → все ключи `mine=true`. Есть доступ — `videos.update` snippet (title+categoryId обязательны; categoryId с list). Нет — `error=auth_needed`, очередь `/var/lib/quazar/svyaznoy/pending-actions.json` (chmod 600, без дубля videoId) и просьба входа по-русски;
+- `channels-status` после успешного mine на канале с pending — исполняет video-update, `status=done`, запоминает доступ;
+- Секретарь зовёт это раз в `QUAZAR_CHANNELS_CHECK_SEC` (по умолчанию 1800 с), пишет `CHANNELS_ACCESS` в лог; в чат сайта — только если статус **ухудшился** (`ok` → `lost`). Новый youtube `ok` — повтор pending через связного. Новый pending `auth_needed` — `send_chat` + `telegram-send` в обсуждение `-1006016246666` один раз (`askedTelegram`).
 
 Helpers (без смены имени): `quazar-youtube-status`, `quazar-youtube-my-comments`, …
 

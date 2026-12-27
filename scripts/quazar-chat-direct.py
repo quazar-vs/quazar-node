@@ -1852,8 +1852,112 @@ def _channels_access_label(kind: str, item: dict) -> str:
     return str(item.get("addr") or "mail")
 
 
+TG_DISCUSSION_CHAT_ID = "-1006016246666"
+VIDEO_ACCESS_ASK_KQA = (
+    "Распоряжение: изменить описание ролика https://youtu.be/KqaEFS5j7MQ "
+    "на канале Quazar_Aya (@algonizm_aya). Канал принадлежит Google-аккаунту "
+    "algonizmail. Сейчас у Айи нет входа на этот канал. Дайте доступ "
+    "(войти как algonizmail и выбрать канал Quazar_Aya). "
+    "Когда доступ будет — исполню и запомню."
+)
+
+
+def _pending_access_ask_text(action: dict) -> str:
+    vid = str(action.get("videoId") or "").strip()
+    if vid == "KqaEFS5j7MQ":
+        return VIDEO_ACCESS_ASK_KQA
+    title = (action.get("channelTitle") or action.get("title") or "канале").strip()
+    hint = (action.get("account_hint") or action.get("hint") or "владельца канала").strip()
+    link = f"https://youtu.be/{vid}" if vid else "ролика"
+    return (
+        f"Распоряжение: изменить описание ролика {link} на канале {title}. "
+        f"Канал принадлежит Google-аккаунту {hint}. "
+        "Сейчас у Айи нет входа на этот канал. Дайте доступ. "
+        "Когда доступ будет — исполню и запомню."
+    )
+
+
+def _run_pending_video_updates(actions: list) -> None:
+    """Retry waiting video-update via svyaznoy (after new youtube access=ok)."""
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        if action.get("kind") != "video-update":
+            continue
+        if action.get("status") not in (None, "waiting_access"):
+            continue
+        vid = str(action.get("videoId") or "").strip()
+        if not vid:
+            continue
+        args = ["--cmd", "video-update", "--parent", vid]
+        desc = action.get("description")
+        if isinstance(desc, str) and desc != "":
+            args += ["--text", desc]
+        title = (action.get("title") or "").strip()
+        if title:
+            args += ["--handle", title]
+        posted = youtube_agent_cmd(args, timeout=120)
+        ok = bool(posted.get("ok"))
+        log(f"PENDING_VIDEO_UPDATE video={vid} ok={ok}")
+        if ok:
+            notice = posted.get("reply") or f"Исполнила обновление ролика {vid}."
+            send_chat(str(notice))
+        elif str(posted.get("error") or "") == "auth_needed":
+            log(f"PENDING_VIDEO_UPDATE still auth_needed video={vid}")
+        else:
+            log(f"PENDING_VIDEO_UPDATE_FAIL video={vid} {posted.get('error') or posted.get('reply')}")
+
+
+def _ask_pending_video_access_once(actions: list) -> None:
+    """send_chat + telegram-send to discussion once (askedTelegram). Never spam the channel."""
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        if action.get("kind") != "video-update":
+            continue
+        if action.get("status") != "waiting_access":
+            continue
+        if action.get("askedTelegram"):
+            continue
+        vid = str(action.get("videoId") or "").strip()
+        if not vid:
+            continue
+        msg = _pending_access_ask_text(action)
+        send_chat(msg)
+        tg = youtube_agent_cmd(
+            [
+                "--cmd",
+                "telegram-send",
+                "--channel",
+                TG_DISCUSSION_CHAT_ID,
+                "--text",
+                msg,
+            ],
+            timeout=40,
+        )
+        log(
+            f"PENDING_ACCESS_ASK video={vid} telegram={bool(tg.get('ok'))} "
+            f"chat={TG_DISCUSSION_CHAT_ID}"
+        )
+        youtube_agent_cmd(
+            [
+                "--cmd",
+                "pending-actions",
+                "--parent",
+                vid,
+                "--handle",
+                "asked-telegram",
+            ],
+            timeout=20,
+        )
+
+
 def process_channels_access(st: dict) -> None:
-    """Periodic registry check via svyaznoy. Chat only if access worsened ok→lost."""
+    """Periodic registry check via svyaznoy. Chat only if access worsened ok→lost.
+
+    New youtube access=ok → retry pending video-update via svyaznoy.
+    New pending auth_needed → ask access once in site chat + Telegram discussion.
+    """
     now_ts = time.time()
     last = float(st.get("channels_poll_ts") or 0)
     interval = float(os.environ.get("QUAZAR_CHANNELS_CHECK_SEC", "1800"))
@@ -1877,6 +1981,7 @@ def process_channels_access(st: dict) -> None:
         prev_ok = {}
     new_ok: dict[str, bool] = {}
     lost_names: list[str] = []
+    newly_ok_youtube = False
     groups = (
         ("youtube", data.get("youtube") or result.get("youtube") or [], "id", ("ok",), ("lost", "error")),
         ("telegram", data.get("telegram") or result.get("telegram") or [], "id", ("ok",), ("lost", "error")),
@@ -1895,6 +2000,8 @@ def process_channels_access(st: dict) -> None:
             access = str(item.get("access") or "").strip().lower()
             is_ok = access in ok_vals
             new_ok[key] = is_ok
+            if kind == "youtube" and is_ok and not prev_ok.get(key):
+                newly_ok_youtube = True
             if prev_ok.get(key) and access in lost_vals:
                 lost_names.append(_channels_access_label(kind, item))
     st["channels_access_ok"] = new_ok
@@ -1905,6 +2012,19 @@ def process_channels_access(st: dict) -> None:
             if name not in unique:
                 unique.append(name)
         send_chat("Нет доступа к каналам: " + ", ".join(unique) + ".")
+
+    pending = data.get("pendingActions") or result.get("pendingActions") or []
+    if not isinstance(pending, list):
+        pending = []
+    if newly_ok_youtube:
+        _run_pending_video_updates(pending)
+        refreshed = youtube_agent_cmd(["--cmd", "pending-actions"], timeout=20)
+        rdata = refreshed.get("data") if isinstance(refreshed.get("data"), dict) else refreshed
+        if isinstance(rdata, dict) and isinstance(rdata.get("actions"), list):
+            pending = rdata["actions"]
+        elif isinstance(refreshed.get("actions"), list):
+            pending = refreshed["actions"]
+    _ask_pending_video_access_once(pending)
 
 
 def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:

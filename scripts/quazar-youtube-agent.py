@@ -14,6 +14,8 @@ Commands:
   --cmd mail-status|mail-inbox
   --cmd telegram-status|telegram-updates|telegram-send
   --cmd channels-status
+  --cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]
+  --cmd pending-actions [--parent VIDEO_ID --handle asked-telegram]
   --cmd reply --parent <topLevelCommentId> --text "..."
   --cmd pending [--channel UC…] [--bootstrap]
   natural language for status/comments/pending/mail/telegram
@@ -111,6 +113,12 @@ CHANNELS_REGISTRY = Path(
     os.environ.get(
         "QUAZAR_CHANNELS_REGISTRY",
         str(SVYAZNOY_HOME / "channels-registry.json"),
+    )
+)
+PENDING_ACTIONS = Path(
+    os.environ.get(
+        "QUAZAR_SVYAZNOY_PENDING_ACTIONS",
+        str(SVYAZNOY_HOME / "pending-actions.json"),
     )
 )
 YOUTUBE_CHANNEL_ENV = Path(
@@ -234,18 +242,22 @@ def google_creds(path: Path | None = None):
     return creds
 
 
-def yt_build():
+def yt_build(token_path: Path | str | None = None):
+    """YouTube client for one OAuth file. Default = primary TOKEN.
+
+    Pass token_path to use a specific google_token*.json (filename/path only;
+    never log the file body). To walk every key, use resolve_access_* /
+    discover_google_token_files like channels-status.
+    """
     from googleapiclient.discovery import build
 
-    creds = google_creds()
+    path = Path(token_path) if token_path else None
+    creds = google_creds(path)
     return build("youtube", "v3", credentials=creds, cache_discovery=False), creds
 
 
 def yt_build_from(path: Path):
-    from googleapiclient.discovery import build
-
-    creds = google_creds(path)
-    return build("youtube", "v3", credentials=creds, cache_discovery=False), creds
+    return yt_build(path)
 
 
 def classify_channel_error(exc: BaseException) -> str:
@@ -2325,11 +2337,28 @@ def discover_google_token_files() -> tuple[list[Path], bool]:
     return working, backup_exists
 
 
+_MINE_CACHE: dict[str, dict] = {}
+
+
+def _token_slot_name(path: Path | str | None) -> str:
+    """Filename only — never the token body."""
+    if path is None:
+        return ""
+    return Path(path).name
+
+
 def _youtube_mine_for_token(path: Path) -> dict:
     """channels.list mine=true for one token. No token body in result."""
+    try:
+        cache_key = str(path.resolve())
+    except OSError:
+        cache_key = str(path)
+    cached = _MINE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     slot = path.name
     try:
-        yt, _creds = yt_build_from(path)
+        yt, _creds = yt_build(path)
         mine: list[dict] = []
         page = None
         while True:
@@ -2358,14 +2387,19 @@ def _youtube_mine_for_token(path: Path) -> dict:
             page = resp.get("nextPageToken")
             if not page:
                 break
-        return {"slot": slot, "valid": True, "mine": mine, "error": None}
+        result = {"slot": slot, "valid": True, "mine": mine, "error": None, "path": str(path)}
+        _MINE_CACHE[cache_key] = result
+        return result
     except Exception as e:
-        return {
+        result = {
             "slot": slot,
             "valid": False,
             "mine": [],
             "error": classify_channel_error(e),
+            "path": str(path),
         }
+        _MINE_CACHE[cache_key] = result
+        return result
 
 
 def _youtube_public_lookup(yt, cid: str) -> tuple[dict | None, str | None]:
@@ -2386,6 +2420,592 @@ def _youtube_public_lookup(yt, cid: str) -> tuple[dict | None, str | None]:
         }, None
     except Exception as e:
         return None, classify_channel_error(e)
+
+
+def pending_actions_path() -> Path:
+    return Path(
+        os.environ.get(
+            "QUAZAR_SVYAZNOY_PENDING_ACTIONS",
+            str(PENDING_ACTIONS),
+        )
+    )
+
+
+def load_pending_actions() -> dict:
+    path = pending_actions_path()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("version", 1)
+                if not isinstance(data.get("actions"), list):
+                    data["actions"] = []
+                return data
+        except Exception:
+            pass
+    return {"version": 1, "actions": []}
+
+
+def save_pending_actions(data: dict) -> None:
+    path = pending_actions_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": int(data.get("version") or 1),
+        "updatedAt": now_iso(),
+        "actions": list(data.get("actions") or []),
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    path.chmod(0o600)
+
+
+def _pending_video_action(video_id: str) -> dict | None:
+    vid = (video_id or "").strip()
+    if not vid:
+        return None
+    for item in load_pending_actions().get("actions") or []:
+        if isinstance(item, dict) and item.get("kind") == "video-update" and item.get("videoId") == vid:
+            return item
+    return None
+
+
+def enqueue_video_update_pending(
+    video_id: str,
+    title: str | None,
+    description: str | None,
+) -> dict:
+    """Queue a video-update until a key for that channel appears. Dedup by videoId."""
+    vid = (video_id or "").strip()
+    data = load_pending_actions()
+    actions = data.setdefault("actions", [])
+    for item in actions:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") != "video-update" or item.get("videoId") != vid:
+            continue
+        if title:
+            item["title"] = title
+        if description is not None:
+            item["description"] = description
+        if item.get("status") == "done":
+            item["status"] = "waiting_access"
+            item.pop("doneAt", None)
+        item.setdefault("askedAt", now_iso())
+        item.setdefault("askedTelegram", False)
+        save_pending_actions(data)
+        return item
+    item = {
+        "kind": "video-update",
+        "videoId": vid,
+        "title": title or None,
+        "description": description or "",
+        "askedAt": now_iso(),
+        "status": "waiting_access",
+        "askedTelegram": False,
+    }
+    actions.append(item)
+    save_pending_actions(data)
+    return item
+
+
+def mark_pending_asked_telegram(video_id: str) -> dict | None:
+    vid = (video_id or "").strip()
+    data = load_pending_actions()
+    found = None
+    for item in data.get("actions") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") == "video-update" and item.get("videoId") == vid:
+            item["askedTelegram"] = True
+            item["askedTelegramAt"] = now_iso()
+            found = item
+    if found is not None:
+        save_pending_actions(data)
+    return found
+
+
+def complete_pending_video_update(video_id: str) -> None:
+    vid = (video_id or "").strip()
+    data = load_pending_actions()
+    changed = False
+    for item in data.get("actions") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") == "video-update" and item.get("videoId") == vid:
+            if item.get("status") != "done":
+                item["status"] = "done"
+                item["doneAt"] = now_iso()
+                changed = True
+    if changed:
+        save_pending_actions(data)
+
+
+def _remember_youtube_access(
+    channel_id: str,
+    access: str,
+    token_slot: str | None = None,
+    meta: dict | None = None,
+) -> None:
+    """Write lastAccess / boundTokenSlot (filename only) into youtube[] registry."""
+    cid = (channel_id or "").strip()
+    if not cid:
+        return
+    try:
+        reg = merge_channels_registry(load_channels_registry())
+        extra = dict(meta or {})
+        extra.pop("id", None)
+        entry = _registry_add(reg.setdefault("youtube", []), "id", cid, extra)
+        entry["lastAccess"] = access
+        slot = _token_slot_name(token_slot) if token_slot else ""
+        if access == "ok" and slot:
+            entry["boundTokenSlot"] = slot
+        save_channels_registry(reg)
+    except Exception:
+        pass
+
+
+def _registry_hint_for_channel(channel_id: str) -> dict:
+    cid = (channel_id or "").strip()
+    found: dict = {}
+    try:
+        reg = merge_channels_registry(load_channels_registry())
+    except Exception:
+        return found
+    for entry in reg.get("youtube") or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("id") or "").strip() == cid:
+            found["hint"] = (entry.get("hint") or "").strip() or None
+            found["title"] = (entry.get("title") or "").strip() or None
+            found["handle"] = (entry.get("handle") or "").strip() or None
+            found["boundTokenSlot"] = (entry.get("boundTokenSlot") or "").strip() or None
+            break
+    return found
+
+
+def _first_working_youtube() -> tuple[object | None, Path | None, str | None]:
+    """(yt, path, error) — first valid google_token*.json, same walk as channels-status."""
+    working, _ = discover_google_token_files()
+    last_err = None
+    for path in working:
+        try:
+            yt, _creds = yt_build(path)
+            return yt, path, None
+        except Exception as e:
+            last_err = classify_channel_error(e)
+    return None, None, last_err or "no_token"
+
+
+def _video_id_from_arg(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = re.search(
+        r"(?:youtu\.be/|youtube\.com/(?:watch\?.*?v=|embed/|shorts/|live/))([A-Za-z0-9_-]{11})",
+        text,
+    )
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", text):
+        return text
+    return text
+
+
+_DIGITAL_REPUBLIC_RE = re.compile(r"цифровая республика", re.IGNORECASE)
+
+
+def title_for_video_update(current: str, handle: str | None) -> str:
+    """--handle is the new title; else keep current, swapping «цифровая республика»."""
+    if (handle or "").strip():
+        return handle.strip()
+    return _DIGITAL_REPUBLIC_RE.sub("виртуальная республика", current or "")
+
+
+def resolve_access_for_channel(channel_id: str) -> dict:
+    """Walk every working google_token*.json (not .bak): mine=true, is channelId there?"""
+    cid = (channel_id or "").strip()
+    hint_meta = _registry_hint_for_channel(cid)
+    working, _ = discover_google_token_files()
+    public_yt = None
+    last_err = None
+    for path in working:
+        info = _youtube_mine_for_token(path)
+        if not info.get("valid"):
+            last_err = info.get("error") or last_err
+            continue
+        if public_yt is None:
+            try:
+                public_yt, _ = yt_build(path)
+            except Exception:
+                public_yt = None
+        for m in info.get("mine") or []:
+            if (m.get("id") or "").strip() != cid:
+                continue
+            owner = {
+                "id": cid,
+                "title": m.get("title") or hint_meta.get("title"),
+                "handle": m.get("handle") or hint_meta.get("handle"),
+            }
+            _remember_youtube_access(
+                cid,
+                "ok",
+                info.get("slot"),
+                {"title": owner.get("title"), "handle": owner.get("handle"), "source": "mine"},
+            )
+            return {
+                "ok": True,
+                "access": "ok",
+                "owner_channel": owner,
+                "token_path": str(path),
+                "token_slot": info.get("slot") or path.name,
+                "account_hint": hint_meta.get("hint"),
+                "error": None,
+            }
+    public = None
+    pub_err = None
+    if cid and public_yt is not None:
+        public, pub_err = _youtube_public_lookup(public_yt, cid)
+    elif cid:
+        yt, _path, err = _first_working_youtube()
+        last_err = err or last_err
+        if yt is not None:
+            public, pub_err = _youtube_public_lookup(yt, cid)
+    owner = {
+        "id": cid or None,
+        "title": (public or {}).get("title") or hint_meta.get("title"),
+        "handle": (public or {}).get("handle") or hint_meta.get("handle"),
+    }
+    if public:
+        expect_owner = bool(hint_meta.get("hint")) or cid != LEGACY_CHANNEL_ID
+        if cid == LEGACY_CHANNEL_ID:
+            expect_owner = False
+        access = "auth_needed" if expect_owner else "read_only"
+        _remember_youtube_access(cid, access, None, {"title": owner.get("title"), "handle": owner.get("handle")})
+        return {
+            "ok": False,
+            "access": access,
+            "owner_channel": owner,
+            "token_path": None,
+            "token_slot": None,
+            "account_hint": hint_meta.get("hint"),
+            "error": "auth_needed" if access == "auth_needed" else None,
+        }
+    access = "lost" if pub_err == "404" or (public_yt is not None and not public) else "auth_needed"
+    if cid:
+        _remember_youtube_access(cid, access, None, hint_meta)
+    return {
+        "ok": False,
+        "access": access,
+        "owner_channel": owner,
+        "token_path": None,
+        "token_slot": None,
+        "account_hint": hint_meta.get("hint"),
+        "error": pub_err or last_err or access,
+    }
+
+
+def resolve_access_for_video(video_id: str) -> dict:
+    """videos.list → channelId, title, description, channelTitle; then resolve_access_for_channel."""
+    vid = _video_id_from_arg(video_id)
+    empty = {
+        "ok": False,
+        "videoId": vid or None,
+        "access": "auth_needed",
+        "owner_channel": None,
+        "token_path": None,
+        "token_slot": None,
+        "account_hint": None,
+        "error": "no_video_id" if not vid else "no_token",
+    }
+    if not vid:
+        return empty
+    yt, path, err = _first_working_youtube()
+    if yt is None:
+        empty["error"] = err or "no_token"
+        return empty
+    try:
+        resp = yt.videos().list(part="snippet", id=vid).execute()
+        items = resp.get("items") or []
+    except Exception as e:
+        empty["error"] = classify_channel_error(e)
+        empty["access"] = "lost"
+        return empty
+    if not items:
+        return {
+            "ok": False,
+            "videoId": vid,
+            "access": "lost",
+            "owner_channel": None,
+            "token_path": None,
+            "token_slot": None,
+            "account_hint": None,
+            "error": "video_not_found",
+            "title": None,
+            "description": None,
+            "channelTitle": None,
+            "categoryId": None,
+        }
+    sn = items[0].get("snippet") or {}
+    channel_id = (sn.get("channelId") or "").strip()
+    title = (sn.get("title") or "").strip()
+    description = sn.get("description") or ""
+    channel_title = (sn.get("channelTitle") or "").strip()
+    category_id = str(sn.get("categoryId") or "").strip() or None
+    tags = sn.get("tags") if isinstance(sn.get("tags"), list) else None
+    default_language = (sn.get("defaultLanguage") or "").strip() or None
+    ch = resolve_access_for_channel(channel_id) if channel_id else {
+        "ok": False,
+        "access": "auth_needed",
+        "owner_channel": {"id": None, "title": channel_title, "handle": None},
+        "token_path": None,
+        "token_slot": None,
+        "account_hint": None,
+        "error": "no_channel_id",
+    }
+    owner = ch.get("owner_channel") if isinstance(ch.get("owner_channel"), dict) else {}
+    owner = {
+        "id": owner.get("id") or channel_id,
+        "title": owner.get("title") or channel_title,
+        "handle": owner.get("handle"),
+    }
+    return {
+        "ok": bool(ch.get("ok")),
+        "videoId": vid,
+        "access": ch.get("access") or "auth_needed",
+        "owner_channel": owner,
+        "token_path": ch.get("token_path"),
+        "token_slot": ch.get("token_slot"),
+        "account_hint": ch.get("account_hint"),
+        "error": None if ch.get("access") == "ok" else (ch.get("error") or ch.get("access")),
+        "title": title,
+        "description": description,
+        "channelTitle": channel_title,
+        "categoryId": category_id,
+        "tags": tags,
+        "defaultLanguage": default_language,
+        "lookup_slot": _token_slot_name(path),
+    }
+
+
+def _auth_needed_reply(resolved: dict, video_id: str) -> str:
+    owner = resolved.get("owner_channel") if isinstance(resolved.get("owner_channel"), dict) else {}
+    title = owner.get("title") or resolved.get("channelTitle") or "каналу"
+    handle = owner.get("handle") or ""
+    hint = resolved.get("account_hint") or "владельца канала"
+    handle_s = f" ({handle})" if handle else ""
+    vid = video_id or resolved.get("videoId") or ""
+    link = f" https://youtu.be/{vid}" if vid else ""
+    return (
+        f"Нет доступа к каналу {title}{handle_s}.{link} "
+        f"Канал принадлежит Google-аккаунту {hint}. "
+        f"Дайте доступ (войти как {hint} и выбрать канал {title}). "
+        "Когда доступ будет — исполню и запомню."
+    )
+
+
+def _do_video_update(
+    video_id: str,
+    *,
+    description: str | None,
+    title: str | None,
+    resolved: dict | None = None,
+) -> dict:
+    vid = _video_id_from_arg(video_id)
+    resolved = resolved or resolve_access_for_video(vid)
+    if resolved.get("access") != "ok" or not resolved.get("token_path"):
+        pending = enqueue_video_update_pending(
+            vid,
+            title or resolved.get("title"),
+            description if description is not None else resolved.get("description"),
+        )
+        return {
+            "ok": False,
+            "cmd": "video-update",
+            "error": "auth_needed",
+            "access": resolved.get("access") or "auth_needed",
+            "videoId": vid,
+            "owner_channel": resolved.get("owner_channel"),
+            "account_hint": resolved.get("account_hint"),
+            "token_slot": None,
+            "pending": pending,
+            "reply": _auth_needed_reply(resolved, vid),
+        }
+    token_path = resolved.get("token_path")
+    try:
+        yt, _creds = yt_build(token_path)
+        resp = yt.videos().list(part="snippet", id=vid).execute()
+        items = resp.get("items") or []
+        if not items:
+            return {
+                "ok": False,
+                "cmd": "video-update",
+                "error": "lost",
+                "access": "lost",
+                "videoId": vid,
+                "reply": f"Ролик {vid} не найден.",
+            }
+        sn = items[0].get("snippet") or {}
+        current_title = (sn.get("title") or "").strip()
+        current_desc = sn.get("description") or ""
+        category_id = str(sn.get("categoryId") or resolved.get("categoryId") or "").strip()
+        if not category_id:
+            return {
+                "ok": False,
+                "cmd": "video-update",
+                "error": "no_categoryId",
+                "videoId": vid,
+                "access": "ok",
+                "reply": f"У ролика {vid} нет categoryId — YouTube не даст обновить snippet.",
+            }
+        final_title = title_for_video_update(current_title, title)
+        final_desc = current_desc if description is None else description
+        snippet_body: dict = {
+            "title": final_title,
+            "description": final_desc,
+            "categoryId": category_id,
+        }
+        if isinstance(sn.get("tags"), list) and sn.get("tags"):
+            snippet_body["tags"] = sn["tags"]
+        if sn.get("defaultLanguage"):
+            snippet_body["defaultLanguage"] = sn["defaultLanguage"]
+        yt.videos().update(
+            part="snippet",
+            body={"id": vid, "snippet": snippet_body},
+        ).execute()
+    except Exception as e:
+        err = classify_channel_error(e)
+        if err in ("forbidden", "invalid_grant", "401", "403") or "forbidden" in err:
+            pending = enqueue_video_update_pending(vid, title or resolved.get("title"), description)
+            return {
+                "ok": False,
+                "cmd": "video-update",
+                "error": "auth_needed",
+                "access": "auth_needed",
+                "videoId": vid,
+                "owner_channel": resolved.get("owner_channel"),
+                "account_hint": resolved.get("account_hint"),
+                "pending": pending,
+                "reply": _auth_needed_reply(resolved, vid),
+            }
+        return {
+            "ok": False,
+            "cmd": "video-update",
+            "error": err,
+            "videoId": vid,
+            "access": resolved.get("access"),
+            "reply": f"Не удалось обновить ролик {vid}: {err}",
+        }
+    owner = resolved.get("owner_channel") if isinstance(resolved.get("owner_channel"), dict) else {}
+    slot = resolved.get("token_slot") or _token_slot_name(token_path)
+    _remember_youtube_access(
+        owner.get("id") or "",
+        "ok",
+        slot,
+        {"title": owner.get("title"), "handle": owner.get("handle"), "source": "mine"},
+    )
+    complete_pending_video_update(vid)
+    ch_name = owner.get("title") or resolved.get("channelTitle") or "канале"
+    return {
+        "ok": True,
+        "cmd": "video-update",
+        "videoId": vid,
+        "title": final_title,
+        "description": final_desc,
+        "categoryId": category_id,
+        "access": "ok",
+        "token_slot": slot,
+        "token_path": token_path,
+        "owner_channel": owner,
+        "account_hint": resolved.get("account_hint"),
+        "reply": f"Обновила ролик {vid} на канале {ch_name}.",
+    }
+
+
+def cmd_video_update(parent: str, text: str, handle: str = "", channel: str = "") -> dict:
+    vid = _video_id_from_arg(parent or channel)
+    desc = text if (text or "") != "" else None
+    new_title = (handle or "").strip() or None
+    if not vid:
+        return {
+            "ok": False,
+            "cmd": "video-update",
+            "error": "нужен --parent VIDEO_ID",
+            "reply": "Нет id ролика: передайте --parent VIDEO_ID (или --channel с id ролика).",
+        }
+    resolved = resolve_access_for_video(vid)
+    return _do_video_update(
+        vid,
+        description=desc,
+        title=new_title,
+        resolved=resolved,
+    )
+
+
+def cmd_pending_actions(parent: str = "", handle: str = "") -> dict:
+    mark = (handle or "").strip().lower().replace("_", "-")
+    if mark in ("asked-telegram", "askedtelegram") and parent:
+        item = mark_pending_asked_telegram(_video_id_from_arg(parent))
+        data = load_pending_actions()
+        return {
+            "ok": True,
+            "cmd": "pending-actions",
+            "marked": bool(item),
+            "videoId": _video_id_from_arg(parent),
+            "actions": data.get("actions") or [],
+            "reply": (
+                f"Отметила просьбу доступа по ролику {_video_id_from_arg(parent)}."
+                if item
+                else f"В очереди нет ролика {_video_id_from_arg(parent)}."
+            ),
+        }
+    data = load_pending_actions()
+    waiting = [
+        a
+        for a in (data.get("actions") or [])
+        if isinstance(a, dict) and a.get("status") == "waiting_access"
+    ]
+    return {
+        "ok": True,
+        "cmd": "pending-actions",
+        "actions": data.get("actions") or [],
+        "waiting": len(waiting),
+        "reply": f"Очередь действий связного: ждут доступа {len(waiting)}.",
+    }
+
+
+def _apply_pending_video_updates() -> list[dict]:
+    """If a waiting video-update now has access, run it with that token."""
+    applied: list[dict] = []
+    data = load_pending_actions()
+    for action in list(data.get("actions") or []):
+        if not isinstance(action, dict):
+            continue
+        if action.get("kind") != "video-update" or action.get("status") != "waiting_access":
+            continue
+        vid = (action.get("videoId") or "").strip()
+        if not vid:
+            continue
+        resolved = resolve_access_for_video(vid)
+        if resolved.get("access") != "ok":
+            continue
+        queued_desc = action.get("description")
+        result = _do_video_update(
+            vid,
+            description=queued_desc if isinstance(queued_desc, str) and queued_desc != "" else None,
+            title=(action.get("title") or None),
+            resolved=resolved,
+        )
+        applied.append(
+            {
+                "videoId": vid,
+                "ok": bool(result.get("ok")),
+                "error": None if result.get("ok") else result.get("error"),
+                "token_slot": result.get("token_slot"),
+            }
+        )
+    return applied
 
 
 def _check_youtube_registry(reg: dict) -> tuple[list[dict], list[dict], bool]:
@@ -2409,13 +3029,18 @@ def _check_youtube_registry(reg: dict) -> tuple[list[dict], list[dict], bool]:
             except Exception:
                 yt_client = None
         for m in info["mine"]:
-            owned[m["id"]] = m
-            _registry_add(
+            rec = dict(m)
+            rec["slot"] = info["slot"]
+            rec["token_path"] = str(path)
+            owned[m["id"]] = rec
+            entry = _registry_add(
                 reg.setdefault("youtube", []),
                 "id",
                 m["id"],
                 {"title": m.get("title"), "handle": m.get("handle"), "source": "mine"},
             )
+            entry["lastAccess"] = "ok"
+            entry["boundTokenSlot"] = info["slot"]
     rows: list[dict] = []
     for entry in list(reg.get("youtube") or []):
         if not isinstance(entry, dict):
@@ -2433,6 +3058,8 @@ def _check_youtube_registry(reg: dict) -> tuple[list[dict], list[dict], bool]:
             "hint": hint or None,
             "access": None,
             "error": None,
+            "lastAccess": entry.get("lastAccess"),
+            "boundTokenSlot": entry.get("boundTokenSlot"),
         }
         if cid in owned:
             meta = owned[cid]
@@ -2440,6 +3067,12 @@ def _check_youtube_registry(reg: dict) -> tuple[list[dict], list[dict], bool]:
             row["title"] = entry.get("title") or row["title"]
             row["handle"] = entry.get("handle") or row["handle"]
             row["access"] = "ok"
+            entry["lastAccess"] = "ok"
+            slot = meta.get("slot") or ""
+            if slot:
+                entry["boundTokenSlot"] = slot
+            row["lastAccess"] = "ok"
+            row["boundTokenSlot"] = entry.get("boundTokenSlot")
             rows.append(row)
             continue
         public = None
@@ -2462,6 +3095,8 @@ def _check_youtube_registry(reg: dict) -> tuple[list[dict], list[dict], bool]:
             token_err = next((s["error"] for s in slots if s.get("error")), None)
             row["access"] = "auth_needed"
             row["error"] = token_err or "no_token"
+        entry["lastAccess"] = row["access"]
+        row["lastAccess"] = row["access"]
         rows.append(row)
     return rows, slots, backup_exists
 
@@ -2647,6 +3282,11 @@ def cmd_channels_status() -> dict:
         save_channels_registry(reg)
     except Exception:
         pass
+    pending_applied: list[dict] = []
+    try:
+        pending_applied = _apply_pending_video_updates()
+    except Exception:
+        pending_applied = []
     yt_ok, yt_n = _access_ok_count(youtube_rows, ("ok",))
     tg_ok, tg_n = _access_ok_count(telegram_rows, ("ok",))
     mail_ok, mail_n = _access_ok_count(mail_rows, ("ready",))
@@ -2678,6 +3318,18 @@ def cmd_channels_status() -> dict:
         mail_bits.append(f"{row.get('addr')} — {acc}")
     if mail_bits:
         lines.append("Почта: " + "; ".join(mail_bits) + ".")
+    pending_now = load_pending_actions().get("actions") or []
+    if pending_applied:
+        done_ids = [a.get("videoId") for a in pending_applied if a.get("ok")]
+        if done_ids:
+            lines.append("Исполнила отложенные video-update: " + ", ".join(done_ids) + ".")
+    waiting_n = sum(
+        1
+        for a in pending_now
+        if isinstance(a, dict) and a.get("status") == "waiting_access"
+    )
+    if waiting_n:
+        lines.append(f"В очереди ждут доступа: {waiting_n}.")
     return {
         "ok": True,
         "cmd": "channels-status",
@@ -2688,6 +3340,8 @@ def cmd_channels_status() -> dict:
         "revokedBackupExists": backup_exists,
         "tokenSlots": token_slots,
         "registry": str(CHANNELS_REGISTRY),
+        "pendingActions": pending_now,
+        "pendingApplied": pending_applied,
         "reply": "\n".join(lines),
     }
 
@@ -2790,6 +3444,8 @@ def format_reply(cmd: str, data: dict) -> str:
             "Telegram — telegram-status, telegram-updates, telegram-send. "
             "Реестр всех когда-либо данных каналов — channels-status "
             "(YouTube + Telegram + почта; только добавляет, не забывает). "
+            "Ролик: video-update --parent VIDEO_ID --text DESC [--handle TITLE] "
+            "(все ключи; нет доступа — очередь pending-actions и просьба входа). "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
@@ -2801,7 +3457,8 @@ def main() -> int:
         prog="algonism-svyaznoy",
         description="Алгонизм-связной — внешние каналы (YouTube + mail + Telegram); "
         "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее. "
-        "channels-status: реестр всех когда-либо данных каналов.",
+        "channels-status: реестр всех когда-либо данных каналов. "
+        "video-update: доступ по всем ключам, иначе очередь pending-actions.",
     )
     ap.add_argument("text", nargs="*")
     ap.add_argument(
@@ -2823,6 +3480,8 @@ def main() -> int:
             "telegram-updates",
             "telegram-send",
             "channels-status",
+            "video-update",
+            "pending-actions",
             "usefulness",
             "resolve-handle",
         ],
@@ -2861,6 +3520,12 @@ def main() -> int:
         data = cmd_telegram_send(args.reply_text, args.channel, args.parent)
     elif cmd == "channels-status":
         data = cmd_channels_status()
+    elif cmd == "video-update":
+        data = cmd_video_update(
+            args.parent, args.reply_text, args.handle, args.channel
+        )
+    elif cmd == "pending-actions":
+        data = cmd_pending_actions(args.parent, args.handle)
     elif cmd == "usefulness":
         data = cmd_usefulness()
     elif cmd == "resolve-handle":
@@ -2896,7 +3561,26 @@ def main() -> int:
         result["ok"] = False
         result["error"] = data["error"]
     if cmd == "channels-status" and isinstance(data, dict):
-        for key in ("youtube", "telegram", "mail", "summary"):
+        for key in (
+            "youtube",
+            "telegram",
+            "mail",
+            "summary",
+            "pendingActions",
+            "pendingApplied",
+        ):
+            if key in data:
+                result[key] = data[key]
+    if cmd == "video-update" and isinstance(data, dict):
+        for key in (
+            "videoId",
+            "access",
+            "owner_channel",
+            "account_hint",
+            "token_slot",
+            "pending",
+            "title",
+        ):
             if key in data:
                 result[key] = data[key]
     out(result)
