@@ -89,14 +89,59 @@ fn token_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("data/gmail_oauth.json"))
 }
 
+fn email_slot_name(email: &str) -> String {
+    let safe: String = email
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("gmail_oauth-{safe}.json")
+}
+
+fn token_slot_path(email: &str) -> PathBuf {
+    let base = token_path();
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(email_slot_name(email)),
+        _ => PathBuf::from(email_slot_name(email)),
+    }
+}
+
+fn list_token_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let primary = token_path();
+    if primary.is_file() {
+        out.push(primary.clone());
+    }
+    if let Some(parent) = primary.parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with("gmail_oauth-") && name.ends_with(".json") && path.is_file() {
+                    if !out.iter().any(|p| p == &path) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_token_file_from(path: &Path) -> Result<TokenFile, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("oauth token file: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("oauth token json: {e}"))
+}
+
 fn pending_states() -> &'static Mutex<HashMap<String, Instant>> {
     static STATES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn access_cache() -> &'static Mutex<Option<CachedAccess>> {
-    static CACHE: OnceLock<Mutex<Option<CachedAccess>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+fn access_cache() -> &'static Mutex<HashMap<String, CachedAccess>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedAccess>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn oauth_configured() -> bool {
@@ -104,11 +149,11 @@ pub fn oauth_configured() -> bool {
 }
 
 pub fn is_connected() -> bool {
-    token_path().is_file()
-        && std::fs::read_to_string(token_path())
+    list_token_files().iter().any(|path| {
+        read_token_file_from(path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<TokenFile>(&raw).ok())
             .is_some_and(|t| !t.refresh_token.trim().is_empty())
+    })
 }
 
 fn page(title: &str, body: &str) -> Html<String> {
@@ -147,20 +192,51 @@ fn raw_gmail(rfc: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(rfc)
 }
 
+fn read_token_file_for_email(email: &str) -> Result<TokenFile, String> {
+    let wanted = email.trim().to_lowercase();
+    let slot = token_slot_path(&wanted);
+    if slot.is_file() {
+        return read_token_file_from(&slot);
+    }
+    for path in list_token_files() {
+        if let Ok(token) = read_token_file_from(&path) {
+            if token.email.trim().eq_ignore_ascii_case(&wanted) {
+                return Ok(token);
+            }
+        }
+    }
+    let primary = token_path();
+    if primary.is_file() {
+        return read_token_file_from(&primary);
+    }
+    Err(format!("нет OAuth-слота для {wanted}"))
+}
+
 fn read_token_file() -> Result<TokenFile, String> {
-    let raw = std::fs::read_to_string(token_path()).map_err(|e| format!("oauth token file: {e}"))?;
-    serde_json::from_str(&raw).map_err(|e| format!("oauth token json: {e}"))
+    read_token_file_for_email(&gmail_user())
 }
 
 fn write_token_file(token: &TokenFile) -> Result<(), String> {
-    let path = token_path();
-    if let Some(parent) = path.parent() {
+    let slot = token_slot_path(&token.email);
+    if let Some(parent) = slot.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("oauth token dir: {e}"))?;
         }
     }
     let json = serde_json::to_string(token).map_err(|e| format!("oauth token encode: {e}"))?;
-    atomic_write(&path, json.as_bytes())?;
+    atomic_write(&slot, json.as_bytes())?;
+    // Первый ящик может стать каноническим путём, но чужой слот не затираем.
+    let primary = token_path();
+    if primary.exists() {
+        if let Ok(existing) = read_token_file_from(&primary) {
+            if !existing.email.trim().eq_ignore_ascii_case(token.email.trim()) {
+                return Ok(());
+            }
+        }
+    }
+    if primary != slot {
+        let _ = atomic_write(&primary, json.as_bytes());
+    }
     Ok(())
 }
 
@@ -200,7 +276,7 @@ async fn refresh_access_token(refresh_token: &str) -> Result<(String, u64), Stri
     if let Some(cached) = access_cache()
         .lock()
         .ok()
-        .and_then(|guard| guard.as_ref().cloned())
+        .and_then(|guard| guard.get(refresh_token).cloned())
     {
         if cached.expires_at > Instant::now() + Duration::from_secs(60) {
             return Ok((cached.token, 0));
@@ -224,10 +300,13 @@ async fn refresh_access_token(refresh_token: &str) -> Result<(String, u64), Stri
         .map_err(|e| format!("oauth refresh request: {e}"))?;
     let (access, _, expires) = parse_token_response(resp).await?;
     if let Ok(mut cache) = access_cache().lock() {
-        *cache = Some(CachedAccess {
-            token: access.clone(),
-            expires_at: Instant::now() + Duration::from_secs(expires.max(60)),
-        });
+        cache.insert(
+            refresh_token.to_string(),
+            CachedAccess {
+                token: access.clone(),
+                expires_at: Instant::now() + Duration::from_secs(expires.max(60)),
+            },
+        );
     }
     Ok((access, expires))
 }
@@ -301,7 +380,23 @@ pub async fn send_text(
     subject: &str,
     body: &str,
 ) -> Result<(), String> {
-    send_rfc822(rfc822(from_name, from_email, to, subject, body).as_bytes()).await
+    let stored = read_token_file_for_email(from_email)?;
+    let (access, _) = refresh_access_token(&stored.refresh_token).await?;
+    let encoded = raw_gmail(rfc822(from_name, from_email, to, subject, body).as_bytes());
+    let resp = reqwest::Client::new()
+        .post(SEND_URL)
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "raw": encoded }))
+        .send()
+        .await
+        .map_err(|e| format!("gmail send: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let clipped: String = text.chars().take(200).collect();
+        return Err(format!("gmail send HTTP {status}: {clipped}"));
+    }
+    Ok(())
 }
 
 pub async fn connect_handler() -> Response {
@@ -359,7 +454,7 @@ pub async fn callback_handler(Query(query): Query<CallbackQuery>) -> Response {
     match complete_connect(&code).await {
         Ok(email) => page(
             "Почта подключена",
-            &format!("Письма будут уходить с {email}. Это окно можно закрыть."),
+            &format!("Доступ {email} запомнен отдельным слотом, уже имеющиеся ящики не затёрты. Это окно можно закрыть."),
         )
         .into_response(),
         Err(e) => {
@@ -379,24 +474,25 @@ async fn complete_connect(code: &str) -> Result<String, String> {
         "Google не вернул refresh_token. Нажмите «разрешить» снова (prompt=consent).".to_string()
     })?;
     let email = profile_email(&access).await?.to_lowercase();
-    let expected = gmail_user().to_lowercase();
-    if email != expected {
-        return Err(format!("connected {email}, expected {expected}"));
-    }
     write_token_file(&TokenFile {
         refresh_token: refresh,
         email: email.clone(),
     })?;
-    if let Ok(mut cache) = access_cache().lock() {
-        *cache = None;
-    }
     tracing::info!(%email, "gmail oauth connected");
     Ok(email)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_word, raw_gmail, rfc822};
+    use super::{email_slot_name, encode_word, raw_gmail, rfc822};
+
+    #[test]
+    fn mailbox_slots_do_not_share_filename() {
+        assert_ne!(
+            email_slot_name("algonizmail@gmail.com"),
+            email_slot_name("quazardr@gmail.com")
+        );
+    }
 
     #[test]
     fn ascii_subject_stays_plain() {

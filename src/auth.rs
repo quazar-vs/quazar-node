@@ -544,6 +544,11 @@ impl AuthContext {
         !self.is_node && matches!(self.role, Role::Founder | Role::Aiya)
     }
 
+    /// Айя пользуется ресурсами граждан; гражданин видит и даёт свои.
+    pub fn can_operate_resources(&self) -> bool {
+        self.is_admin()
+    }
+
     pub fn has_permission(&self, required: &Role) -> bool {
         !self.is_node && !self.role.is_candidate() && self.role.satisfies(required)
     }

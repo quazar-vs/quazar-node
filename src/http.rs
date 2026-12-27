@@ -28,6 +28,26 @@ static PUBLIC_AUTH_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 static PUBLIC_APPLICATION_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 static PUBLIC_ABUSE_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 
+fn is_card_resource_path(path: &str) -> bool {
+    if path == "/resources/usable" {
+        return true;
+    }
+    if path.starts_with("/resources/")
+        && (path.ends_with("/health") || path.ends_with("/notified-dead"))
+    {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    parts.len() == 3 && parts[0] == "citizen" && (parts[2] == "card" || parts[2] == "resources")
+}
+
+fn admin_api_key_matches(presented: &str) -> bool {
+    let Ok(expected) = std::env::var("ADMIN_API_KEY") else {
+        return false;
+    };
+    !expected.is_empty() && expected == presented
+}
+
 fn mask_key(key: &str) -> String {
     if key.is_empty() {
         return "<empty>".to_string();
@@ -335,6 +355,14 @@ pub async fn auth_middleware(
     if api_key.is_empty() {
         tracing::warn!(path = %path, "missing API key");
         return response::unauthorized("Invalid or missing API key");
+    }
+
+    if is_card_resource_path(&path) && admin_api_key_matches(&api_key) {
+        let auth = AuthContext::from_api_key("Successful".to_string(), Role::Founder)
+            .with_citizen_id("QZ-1");
+        tracing::debug!(path = %path, "ADMIN_API_KEY accepted for citizen card/resources");
+        req.extensions_mut().insert(auth);
+        return next.run(req).await;
     }
 
     if is_node_secret(&api_key) {

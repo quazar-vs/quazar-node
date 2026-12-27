@@ -1976,6 +1976,30 @@ def process_channels_access(st: dict) -> None:
         return
     log(f"CHANNELS_ACCESS {summary or (result.get('reply') or '')}".strip())
 
+    card = data.get("cardSync") or result.get("cardSync") or {}
+    if isinstance(card, dict) and (card.get("citizen_id") or card.get("resources") is not None):
+        paused = card.get("pausedSlots") or []
+        paused_s = ",".join(paused) if isinstance(paused, list) else "-"
+        log(
+            "CARD_SYNC name=%s kvazi=%s resources=%s usable=%s paused=%s nodeOk=%s"
+            % (
+                card.get("citizen_name") or "-",
+                card.get("kvazi"),
+                len(card.get("resources") or []),
+                card.get("usableCount"),
+                paused_s or "-",
+                card.get("nodeOk"),
+            )
+        )
+        if card.get("notifyMessages") and not card.get("notifiedViaChat"):
+            seen_msg = set()
+            for msg in card.get("notifyMessages") or []:
+                text = str(msg or "").strip()
+                if not text or text in seen_msg:
+                    continue
+                seen_msg.add(text)
+                send_chat(text)
+
     prev_ok = st.get("channels_access_ok")
     if not isinstance(prev_ok, dict):
         prev_ok = {}

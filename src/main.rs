@@ -22,6 +22,7 @@ mod applications;
 mod block_producer;
 mod blockchain;
 mod candidacy;
+mod card;
 mod candidates;
 mod channel;
 mod chain_events;
@@ -91,6 +92,9 @@ use vpn::{
     vpn_status_handler,
 };
 use crypto::assert_production_secrets;
+use card::{
+    get_card, grant_resource, list_usable, mark_notified_dead, report_health,
+};
 use citizen::*;
 use candidacy::{
     appoint_handler, get_candidacy_handler, list_candidacies_handler, nominate_handler, vote_handler,
@@ -565,6 +569,8 @@ async fn main() {
         .route("/citizen/keys", get(list_api_keys))
         .route("/citizen/key/:id", delete(revoke_api_key))
         .route("/citizen/:id", get(get_citizen))
+        .route("/citizen/:id/card", get(get_card))
+        .route("/citizen/:id/resources", post(grant_resource))
         .route("/citizen/:id/status", patch(update_status))
         .route("/citizen/:id/role", patch(update_role))
         .route("/citizen/:id/fulfill", post(fulfill_application))
@@ -578,9 +584,12 @@ async fn main() {
         .route("/citizen/:id/passport/renew", post(renew_passport))
         .route("/citizen/resources", post(resources::add_citizen_resource))
         .route("/resources/contribute", post(resources::contribute_resource))
+        .route("/resources/usable", get(list_usable))
         .route("/resources", get(resources::list_resources))
         .route("/resources/:id/key", get(resources::get_resource_key))
         .route("/resources/:id/grant", post(resources::grant_resource_access))
+        .route("/resources/:id/health", post(report_health))
+        .route("/resources/:id/notified-dead", post(mark_notified_dead))
         .route("/city/:node_id/passes", post(city_pass::issue_visit_pass_handler))
         .route(
             "/city/:node_id/passes/:pass_id/revoke",

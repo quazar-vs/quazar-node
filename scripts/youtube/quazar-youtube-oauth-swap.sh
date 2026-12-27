@@ -1,9 +1,11 @@
 #!/bin/bash
 # Replace YouTube OAuth Desktop client secret and (optionally) start reauth on :8765.
 # Does not print secrets. Do not commit google_*.json.
+# QZ-1: remember slots, never replace a working primary via bare `reauth`.
 set -euo pipefail
 
 HOME_DIR="${QUAZAR_YOUTUBE_HOME:-/var/lib/quazar/youtube}"
+SVYAZNOY_DIR="${QUAZAR_SVYAZNOY_HOME:-/var/lib/quazar/svyaznoy}"
 SECRET="$HOME_DIR/google_client_secret.json"
 TOKEN="$HOME_DIR/google_token.json"
 INBOX_DEFAULT="$HOME_DIR/inbox/google_client_secret.json"
@@ -16,16 +18,48 @@ usage() {
 Usage:
   quazar-youtube-oauth-swap.sh install <path-to-downloaded.json>
   quazar-youtube-oauth-swap.sh install-inbox   # uses /var/lib/quazar/youtube/inbox/google_client_secret.json
-  quazar-youtube-oauth-swap.sh reauth          # start InstalledAppFlow on :8765 (PRIMARY token — algonizmail)
-  quazar-youtube-oauth-swap.sh reauth-to <token.json> [login_hint]
-      # second account; does NOT overwrite primary youtube/google_token.json
+  quazar-youtube-oauth-swap.sh reauth          # ЗАПРЕЩЕНО: затирает primary через symlink
+  quazar-youtube-oauth-swap.sh reauth-to FILE EMAIL
+      # отдельный слот; не трогает другие google_token-*.json
       # example: reauth-to /var/lib/quazar/svyaznoy/google_token-quazardr.json quazardr@gmail.com
-  quazar-youtube-oauth-swap.sh all <json>      # install + reauth
+  quazar-youtube-oauth-swap.sh all <json>      # только install; reauth — через reauth-to
   quazar-youtube-oauth-swap.sh all-inbox
 
 Expect Desktop (installed) client JSON from Google Cloud.
 Redirect URI in Console: http://127.0.0.1:8765/
+
+QZ-1: новый доступ — отдельный файл. Primary symlink не переключается
+на новый слот автоматически, если уже есть другие рабочие.
 U
+}
+
+forbid_bare_reauth() {
+  cat <<'E' >&2
+ERROR: `reauth` без цели ЗАПРЕЩЁН — он затирает primary через symlink.
+
+Используйте:
+  quazar-youtube-oauth-swap.sh reauth-to FILE EMAIL
+
+FILE — ОТДЕЛЬНЫЙ слот, например:
+  /var/lib/quazar/svyaznoy/google_token-quazardr.json
+  /var/lib/quazar/svyaznoy/google_token-algonizmail.json
+
+Не указывайте google_token.json (это symlink на текущий primary).
+Чужие google_token-*.json не трогаются. Primary symlink сам не переключается.
+E
+  exit 2
+}
+
+working_slot_count() {
+  local n=0 p
+  shopt -s nullglob
+  for p in "$SVYAZNOY_DIR"/google_token-*.json "$HOME_DIR"/google_token-*.json; do
+    [[ -f "$p" ]] || continue
+    [[ "$p" == *.bak* || "$p" == *revoked* ]] && continue
+    n=$((n + 1))
+  done
+  shopt -u nullglob
+  echo "$n"
 }
 
 validate_secret() {
@@ -75,8 +109,8 @@ do_install() {
   echo "installed -> $SECRET"
 }
 
-do_reauth() {
-  local dest="${1:-$TOKEN}"
+do_reauth_to() {
+  local dest="${1:?token.json path required}"
   local hint="${2:-}"
   if [[ ! -x "$PY" ]]; then
     echo "ERROR: python missing: $PY" >&2
@@ -87,16 +121,42 @@ do_reauth() {
     exit 1
   fi
   validate_secret "$SECRET"
-  mkdir -p "$(dirname "$dest")"
-  if [[ -f "$dest" ]]; then
-    cp -a "$dest" "$dest.bak.$STAMP"
-    echo "backed up token -> $dest.bak.$STAMP"
+
+  local dest_abs dest_name dest_dir
+  dest_abs="$(readlink -f "$dest" 2>/dev/null || python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$dest")"
+  dest_name="$(basename "$dest_abs")"
+  dest_dir="$(dirname "$dest_abs")"
+
+  if [[ "$dest_name" == "google_token.json" ]]; then
+    echo "ERROR: не пишите в google_token.json — это primary symlink. Нужен ОТДЕЛЬНЫЙ слот google_token-EMAIL.json" >&2
+    exit 2
   fi
+  if [[ -L "$dest" ]]; then
+    echo "ERROR: $dest — symlink; не буду писать поверх чужого слота. Укажите реальный файл google_token-EMAIL.json" >&2
+    exit 2
+  fi
+  if [[ "$dest_name" != google_token-*.json ]]; then
+    echo "ERROR: имя слота должно быть google_token-<local>.json (не primary, не .bak)" >&2
+    exit 2
+  fi
+  if [[ "$dest_name" == *.bak* || "$dest_name" == *revoked* ]]; then
+    echo "ERROR: backup/revoked не является рабочим слотом" >&2
+    exit 2
+  fi
+
+  mkdir -p "$dest_dir"
+  if [[ -f "$dest_abs" ]]; then
+    cp -a "$dest_abs" "$dest_abs.bak.$STAMP"
+    echo "backed up token -> $dest_abs.bak.$STAMP"
+  fi
+
   echo "Starting OAuth on localhost:$PORT (open_browser=False)."
-  echo "token_out=$dest"
+  echo "token_out=$dest_abs"
   echo "On your PC first: ssh -L $PORT:localhost:$PORT root@<vps>"
   echo "Then open the printed Google URL (account ${hint:-that you intend})."
-  exec "$PY" - "$SECRET" "$dest" "$PORT" "$hint" <<'PY'
+  echo "Other google_token-*.json will not be touched. Primary symlink will not be retargeted."
+
+  "$PY" - "$SECRET" "$dest_abs" "$PORT" "$hint" <<'PY'
 import sys
 from pathlib import Path
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -128,6 +188,17 @@ token_path.chmod(0o600)
 print(f"wrote {token_path}")
 print("scopes:", sorted(creds.scopes or []))
 PY
+
+  local others
+  others="$(working_slot_count)"
+  if [[ -L "$TOKEN" || -e "$TOKEN" ]]; then
+    echo "primary $TOKEN left as-is (working slots including new: $others). Not retargeting symlink."
+  elif [[ "$others" -le 1 ]]; then
+    ln -s "$dest_abs" "$TOKEN"
+    echo "primary symlink created -> $dest_abs (was missing, this is the first working slot)."
+  else
+    echo "primary missing but other working slots exist — not auto-switching symlink."
+  fi
 }
 
 cmd="${1:-}"
@@ -139,18 +210,18 @@ case "$cmd" in
     do_install "$INBOX_DEFAULT"
     ;;
   reauth)
-    do_reauth "$TOKEN"
+    forbid_bare_reauth
     ;;
   reauth-to)
-    do_reauth "${2:?token.json path required}" "${3:-}"
+    do_reauth_to "${2:?token.json path required}" "${3:-}"
     ;;
   all)
     do_install "${2:?path to JSON required}"
-    do_reauth
+    echo "secret installed. To add a slot: reauth-to FILE EMAIL (bare reauth forbidden)."
     ;;
   all-inbox)
     do_install "$INBOX_DEFAULT"
-    do_reauth
+    echo "secret installed. To add a slot: reauth-to FILE EMAIL (bare reauth forbidden)."
     ;;
   *)
     usage

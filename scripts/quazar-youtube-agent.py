@@ -47,6 +47,9 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -121,6 +124,12 @@ PENDING_ACTIONS = Path(
         str(SVYAZNOY_HOME / "pending-actions.json"),
     )
 )
+NODE_URL = os.environ.get("QUAZAR_NODE_URL", "http://127.0.0.1:8080").rstrip("/")
+NODE_ENV_FILE = Path(os.environ.get("QUAZAR_NODE_ENV", "/opt/quazar/.env"))
+DEFAULT_GRANTOR = os.environ.get("QUAZAR_RESOURCE_GRANTOR", "seed-master-aiya-001")
+DEAD_NOTIFY_CHAT = os.environ.get("QUAZAR_DEAD_ACCESS_CHAT", "-1006016246666")
+_USABLE_SLOTS: set[str] | None = None
+_PAUSED_SLOTS: set[str] = set()
 YOUTUBE_CHANNEL_ENV = Path(
     os.environ.get("QUAZAR_YOUTUBE_CHANNEL_ENV", "/etc/quazar/youtube-channel.env")
 )
@@ -2337,6 +2346,377 @@ def discover_google_token_files() -> tuple[list[Path], bool]:
     return working, backup_exists
 
 
+def tokens_allowed_to_use() -> tuple[list[Path], bool]:
+    """Working token files whose grantor still has positive kvazi (usable on the card)."""
+    working, backup_exists = discover_google_token_files()
+    if _USABLE_SLOTS is None:
+        return working, backup_exists
+    allowed = [p for p in working if p.name in _USABLE_SLOTS]
+    return allowed, backup_exists
+
+
+def _env_file_value(path: Path, key: str) -> str:
+    """Read KEY=value from a dotenv file. Never logs the value."""
+    if not path.is_file():
+        return ""
+    prefix = key + "="
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if line.startswith(prefix):
+                val = line[len(prefix):].strip()
+                if (val.startswith('"') and val.endswith('"')) or (
+                    val.startswith("'") and val.endswith("'")
+                ):
+                    val = val[1:-1]
+                return val
+    except OSError:
+        return ""
+    return ""
+
+
+def _node_master_key() -> str:
+    for key in ("QUAZAR_NODE_API_KEY", "ADMIN_API_KEY"):
+        v = (os.environ.get(key) or "").strip()
+        if v:
+            return v
+    return (_env_file_value(NODE_ENV_FILE, "ADMIN_API_KEY") or "").strip()
+
+
+def _node_unwrap(data: object) -> dict:
+    if not isinstance(data, dict):
+        return {}
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        return inner
+    return data
+
+
+def _node_request(method: str, path: str, body: dict | None = None, timeout: int = 20) -> dict:
+    """Call quazar-node. Never logs keys or token material."""
+    key = _node_master_key()
+    if not key:
+        return {"ok": False, "error": "no_master_key"}
+    url = f"{NODE_URL}{path}"
+    payload = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method=method.upper(),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        status = e.code
+    except Exception as e:
+        return {"ok": False, "http": 0, "error": type(e).__name__}
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    ok = status in (200, 201) and (
+        not isinstance(parsed, dict) or parsed.get("status") in (None, "success", "ok")
+    )
+    out = {"ok": bool(ok), "http": status}
+    if isinstance(parsed, dict):
+        out.update(parsed)
+        if parsed.get("error") and not out.get("error"):
+            out["error"] = parsed["error"]
+    return out
+
+
+def _node_grant(
+    citizen_ref: str,
+    *,
+    service: str,
+    kind: str,
+    vault_slot: str,
+    external_id: str | None = None,
+    title: str | None = None,
+    handle: str | None = None,
+) -> dict:
+    body: dict = {"service": service, "kind": kind, "vault_slot": vault_slot}
+    if external_id:
+        body["external_id"] = external_id
+    if title:
+        body["title"] = title
+    if handle:
+        body["handle"] = handle
+    ref = urllib.parse.quote(citizen_ref, safe="")
+    return _node_request("POST", f"/citizen/{ref}/resources", body)
+
+
+def _node_health(resource_id: str, ok: bool, error: str | None = None) -> dict:
+    body: dict = {"ok": bool(ok)}
+    if error:
+        body["error"] = error
+    rid = urllib.parse.quote(resource_id, safe="")
+    return _node_request("POST", f"/resources/{rid}/health", body)
+
+
+def _node_notified_dead(resource_id: str) -> dict:
+    rid = urllib.parse.quote(resource_id, safe="")
+    return _node_request("POST", f"/resources/{rid}/notified-dead", {})
+
+
+def _node_get_card(citizen_ref: str) -> dict:
+    ref = urllib.parse.quote(citizen_ref, safe="")
+    return _node_request("GET", f"/citizen/{ref}/card")
+
+
+def _node_list_usable() -> dict:
+    return _node_request("GET", "/resources/usable")
+
+
+def _node_send_chat(text: str) -> bool:
+    """Site chat via public admin send. Key stays in body, never printed."""
+    key = _node_master_key()
+    msg = (text or "").strip()
+    if not key or not msg:
+        return False
+    body = json.dumps({"content": msg[:2000], "admin_key": key}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{NODE_URL}/chat/admin/send",
+        data=body,
+        method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return getattr(resp, "status", 200) in (200, 201)
+    except Exception:
+        return False
+
+
+def _notify_grantor_dead(message: str) -> dict:
+    """Telegram once to Quazar Chat discussion + site chat. No tokens."""
+    sent_tg = False
+    try:
+        tg = cmd_telegram_send(message, DEAD_NOTIFY_CHAT, "")
+        sent_tg = bool(tg.get("ok"))
+    except Exception:
+        sent_tg = False
+    sent_chat = _node_send_chat(message)
+    return {"telegram": sent_tg, "chat": sent_chat}
+
+
+def _resource_from_grant(resp: dict) -> dict:
+    data = _node_unwrap(resp)
+    resource = data.get("resource") if isinstance(data, dict) else None
+    if isinstance(resource, dict):
+        inner = resource.get("resource")
+        if isinstance(inner, dict):
+            merged = dict(inner)
+            for k in ("usable", "kvazi", "kvazi_positive", "passport_valid", "citizen_name"):
+                if k in resource:
+                    merged[k] = resource[k]
+            return merged
+        return resource
+    return {}
+
+
+def _sync_citizen_card(youtube_rows: list[dict], token_slots: list[dict]) -> dict:
+    """Grant existing slots (never replace). Health + notify. Pause if kvazi=0."""
+    global _USABLE_SLOTS, _PAUSED_SLOTS
+    grantor = DEFAULT_GRANTOR
+    granted: list[dict] = []
+    health: list[dict] = []
+    notify_messages: list[str] = []
+    notified_via_chat = False
+    notified_via_telegram = False
+    slot_info = {str(s.get("slot") or ""): s for s in token_slots if isinstance(s, dict)}
+    rows_by_slot: dict[str, list[dict]] = {}
+    for row in youtube_rows:
+        if not isinstance(row, dict):
+            continue
+        slot = str(row.get("boundTokenSlot") or "").strip()
+        if slot:
+            rows_by_slot.setdefault(slot, []).append(row)
+
+    working, _ = discover_google_token_files()
+    for path in working:
+        slot = path.name
+        if _token_is_backup_name(slot) or slot == "google_token.json":
+            continue
+        info = slot_info.get(slot) or {}
+        mine = info.get("mine") if isinstance(info.get("mine"), list) else []
+        meta = mine[0] if mine else {}
+        bound_rows = rows_by_slot.get(slot) or []
+        bound = bound_rows[0] if bound_rows else {}
+        title = (
+            (meta.get("title") if isinstance(meta, dict) else None)
+            or bound.get("title")
+            or None
+        )
+        handle = (
+            (meta.get("handle") if isinstance(meta, dict) else None)
+            or bound.get("handle")
+            or None
+        )
+        external_id = (
+            (meta.get("id") if isinstance(meta, dict) else None)
+            or bound.get("id")
+            or None
+        )
+        resp = _node_grant(
+            grantor,
+            service="youtube",
+            kind="channel",
+            vault_slot=slot,
+            external_id=str(external_id) if external_id else None,
+            title=str(title) if title else None,
+            handle=str(handle) if handle else None,
+        )
+        resource = _resource_from_grant(resp)
+        rid = str(resource.get("id") or "").strip()
+        granted.append(
+            {
+                "vault_slot": slot,
+                "id": rid or None,
+                "already_held": bool(_node_unwrap(resp).get("already_held")),
+                "replaced": bool(_node_unwrap(resp).get("replaced")),
+                "ok": bool(resp.get("ok")),
+            }
+        )
+        if not rid:
+            continue
+        token_err = str(info.get("error") or "").strip()
+        valid = bool(info.get("valid"))
+        dead_access = False
+        dead_err = None
+        if token_err == "invalid_grant" or "invalid_grant" in token_err.lower():
+            dead_access = True
+            dead_err = "invalid_grant"
+        elif not valid:
+            dead_access = True
+            dead_err = token_err or "auth_needed"
+        href = _node_health(rid, ok=not dead_access, error=dead_err)
+        hdata = _node_unwrap(href)
+        health.append(
+            {
+                "id": rid,
+                "vault_slot": slot,
+                "ok": not dead_access,
+                "should_notify_grantor": bool(hdata.get("should_notify_grantor")),
+            }
+        )
+        if hdata.get("should_notify_grantor"):
+            msg = str(hdata.get("notify_message") or "").strip()
+            if not msg:
+                msg = (
+                    f"Гражданину {grantor}: доступ слота {slot} стал неработоспособен. "
+                    "Айя слот помнит и не затирает другие."
+                )
+            notify_messages.append(msg)
+            sent = _notify_grantor_dead(msg)
+            notified_via_telegram = notified_via_telegram or bool(sent.get("telegram"))
+            notified_via_chat = (
+                notified_via_chat
+                or bool(hdata.get("notified_via_chat"))
+                or bool(sent.get("chat"))
+            )
+            _node_notified_dead(rid)
+
+    card_resp = _node_get_card(grantor)
+    card = _node_unwrap(card_resp)
+    usable_resp = _node_list_usable()
+    usable_data = _node_unwrap(usable_resp)
+    usable_list = usable_data.get("resources") if isinstance(usable_data, dict) else None
+    if not isinstance(usable_list, list):
+        usable_list = []
+    usable_slots = {
+        str(r.get("vault_slot") or r.get("resource", {}).get("vault_slot") or "")
+        for r in usable_list
+        if isinstance(r, dict)
+    }
+    usable_slots.discard("")
+    paused: set[str] = set()
+    resources_out: list[dict] = []
+    card_resources = card.get("resources") if isinstance(card, dict) else None
+    if isinstance(card_resources, list):
+        for item in card_resources:
+            if not isinstance(item, dict):
+                continue
+            inner = item.get("resource") if isinstance(item.get("resource"), dict) else item
+            slot = str(inner.get("vault_slot") or "").strip()
+            kvazi_pos = bool(item.get("kvazi_positive", card.get("kvazi_positive")))
+            status = str(inner.get("status") or item.get("status") or "")
+            resources_out.append(
+                {
+                    "id": inner.get("id"),
+                    "service": inner.get("service"),
+                    "kind": inner.get("kind"),
+                    "vault_slot": slot,
+                    "status": status,
+                    "usable": bool(item.get("usable")),
+                    "kvazi_positive": kvazi_pos,
+                    "title": inner.get("title") or item.get("title"),
+                    "external_id": inner.get("external_id"),
+                }
+            )
+            if slot and (not kvazi_pos or status == "paused_kvazi" or not item.get("usable")):
+                if not kvazi_pos or status == "paused_kvazi":
+                    paused.add(slot)
+    if card_resp.get("ok"):
+        _USABLE_SLOTS = usable_slots
+        _PAUSED_SLOTS = paused
+    return {
+        "citizen_id": card.get("citizen_id") if isinstance(card, dict) else None,
+        "citizen_name": card.get("citizen_name") if isinstance(card, dict) else None,
+        "kvazi": card.get("kvazi") if isinstance(card, dict) else None,
+        "kvazi_positive": card.get("kvazi_positive") if isinstance(card, dict) else None,
+        "passport_valid": card.get("passport_valid") if isinstance(card, dict) else None,
+        "resources": resources_out,
+        "usableCount": len(usable_slots),
+        "pausedSlots": sorted(paused),
+        "granted": granted,
+        "health": health,
+        "notifyMessages": notify_messages,
+        "notifiedViaChat": notified_via_chat,
+        "notifiedViaTelegram": notified_via_telegram,
+        "nodeOk": bool(card_resp.get("ok")),
+    }
+
+
+def _mark_slot_dead(slot: str, error: str) -> None:
+    if not slot or _token_is_backup_name(slot):
+        return
+    card = _node_unwrap(_node_get_card(DEFAULT_GRANTOR))
+    resources = card.get("resources") if isinstance(card, dict) else None
+    if not isinstance(resources, list):
+        return
+    for item in resources:
+        if not isinstance(item, dict):
+            continue
+        inner = item.get("resource") if isinstance(item.get("resource"), dict) else item
+        if str(inner.get("vault_slot") or "") != slot:
+            continue
+        rid = str(inner.get("id") or "").strip()
+        if not rid:
+            continue
+        href = _node_health(rid, False, error)
+        hdata = _node_unwrap(href)
+        if hdata.get("should_notify_grantor"):
+            msg = str(hdata.get("notify_message") or "").strip() or (
+                f"Гражданину {DEFAULT_GRANTOR}: доступ слота {slot} стал неработоспособен."
+            )
+            _notify_grantor_dead(msg)
+            _node_notified_dead(rid)
+        break
+
+
 _MINE_CACHE: dict[str, dict] = {}
 
 
@@ -2586,8 +2966,8 @@ def _registry_hint_for_channel(channel_id: str) -> dict:
 
 
 def _first_working_youtube() -> tuple[object | None, Path | None, str | None]:
-    """(yt, path, error) — first valid google_token*.json, same walk as channels-status."""
-    working, _ = discover_google_token_files()
+    """(yt, path, error) — first valid google_token*.json allowed by card (kvazi)."""
+    working, _ = tokens_allowed_to_use()
     last_err = None
     for path in working:
         try:
@@ -2624,10 +3004,10 @@ def title_for_video_update(current: str, handle: str | None) -> str:
 
 
 def resolve_access_for_channel(channel_id: str) -> dict:
-    """Walk every working google_token*.json (not .bak): mine=true, is channelId there?"""
+    """Walk every usable google_token*.json (not .bak, grantor kvazi>0): mine=true, is channelId there?"""
     cid = (channel_id or "").strip()
     hint_meta = _registry_hint_for_channel(cid)
-    working, _ = discover_google_token_files()
+    working, _ = tokens_allowed_to_use()
     public_yt = None
     last_err = None
     for path in working:
@@ -2876,6 +3256,12 @@ def _do_video_update(
         ).execute()
     except Exception as e:
         err = classify_channel_error(e)
+        if err in ("invalid_grant", "auth_needed"):
+            slot = _token_slot_name(token_path)
+            try:
+                _mark_slot_dead(slot, err)
+            except Exception:
+                pass
         if err in ("forbidden", "invalid_grant", "401", "403") or "forbidden" in err:
             pending = enqueue_video_update_pending(vid, title or resolved.get("title"), description)
             return {
@@ -2934,6 +3320,12 @@ def cmd_video_update(parent: str, text: str, handle: str = "", channel: str = ""
             "error": "нужен --parent VIDEO_ID",
             "reply": "Нет id ролика: передайте --parent VIDEO_ID (или --channel с id ролика).",
         }
+    try:
+        working, _ = discover_google_token_files()
+        token_slots = [_youtube_mine_for_token(p) for p in working]
+        _sync_citizen_card([], token_slots)
+    except Exception:
+        pass
     resolved = resolve_access_for_video(vid)
     return _do_video_update(
         vid,
@@ -3282,6 +3674,11 @@ def cmd_channels_status() -> dict:
         save_channels_registry(reg)
     except Exception:
         pass
+    card_sync: dict = {}
+    try:
+        card_sync = _sync_citizen_card(youtube_rows, token_slots)
+    except Exception:
+        card_sync = {"nodeOk": False, "error": "card_sync_failed"}
     pending_applied: list[dict] = []
     try:
         pending_applied = _apply_pending_video_updates()
@@ -3330,6 +3727,18 @@ def cmd_channels_status() -> dict:
     )
     if waiting_n:
         lines.append(f"В очереди ждут доступа: {waiting_n}.")
+    if card_sync.get("kvazi") is not None:
+        n_res = len(card_sync.get("resources") or [])
+        lines.append(
+            f"Карточка {card_sync.get('citizen_name') or grantor_name()}: "
+            f"квази {card_sync.get('kvazi')}, слотов {n_res}, "
+            f"usable {card_sync.get('usableCount')}."
+        )
+    paused = card_sync.get("pausedSlots") or []
+    if paused:
+        lines.append("Слоты на паузе (квази дателя не положительный): " + ", ".join(paused) + ".")
+    if card_sync.get("notifyMessages"):
+        lines.append("Дателя уведомила о мёртвом доступе.")
     return {
         "ok": True,
         "cmd": "channels-status",
@@ -3342,8 +3751,13 @@ def cmd_channels_status() -> dict:
         "registry": str(CHANNELS_REGISTRY),
         "pendingActions": pending_now,
         "pendingApplied": pending_applied,
+        "cardSync": card_sync,
         "reply": "\n".join(lines),
     }
+
+
+def grantor_name() -> str:
+    return DEFAULT_GRANTOR
 
 
 def detect_cmd(text: str) -> str:
@@ -3568,6 +3982,8 @@ def main() -> int:
             "summary",
             "pendingActions",
             "pendingApplied",
+            "cardSync",
+            "tokenSlots",
         ):
             if key in data:
                 result[key] = data[key]

@@ -2759,3 +2759,102 @@ async fn communication_mirrors_citizen_channel() {
     .expect("bot message");
     assert!(bot_msgs >= 1);
 }
+
+#[tokio::test]
+async fn citizen_card_keeps_both_resource_slots() {
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip citizen_card_keeps_both_resource_slots: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool)
+        .await
+        .expect("migrations should apply");
+
+    let (_event_id, citizen_id, name) = unique_citizen_fixture();
+    let event = build_citizen_added_event(
+        &format!("citizen_add_{citizen_id}"),
+        &citizen_id,
+        &name,
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f8077986",
+        "TestCity",
+        "Citizen",
+        "system",
+        1_700_000_000,
+    );
+    let mut tx = pool.begin().await.expect("begin tx");
+    apply_event_projections_in_tx(&mut tx, std::slice::from_ref(&event))
+        .await
+        .expect("projection");
+    tx.commit().await.expect("commit");
+
+    sqlx::query("INSERT INTO balances (citizen_id, amount) VALUES ($1, 10) ON CONFLICT (citizen_id) DO UPDATE SET amount = 10")
+        .bind(&citizen_id)
+        .execute(&pool)
+        .await
+        .expect("kvazi");
+
+    for slot in ["google_token-quazardr.json", "google_token-algonizmail.json"] {
+        sqlx::query(
+            "INSERT INTO citizen_card_resources
+             (id, citizen_id, service, kind, external_id, title, handle, vault_slot, status, created_at)
+             VALUES ($1, $2, 'youtube', 'channel', $3, $3, $3, $4, 'pending_verify', 1700000000)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&citizen_id)
+        .bind(slot)
+        .bind(slot)
+        .execute(&pool)
+        .await
+        .expect("insert resource");
+    }
+
+    let before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM citizen_card_resources WHERE citizen_id = $1",
+    )
+    .bind(&citizen_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(before, 2);
+
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM citizen_card_resources
+         WHERE citizen_id = $1 AND service = 'youtube' AND vault_slot = 'google_token-quazardr.json'",
+    )
+    .bind(&citizen_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("lookup");
+    assert!(existing.is_some());
+
+    let slots: Vec<String> = sqlx::query_scalar(
+        "SELECT vault_slot FROM citizen_card_resources WHERE citizen_id = $1 ORDER BY vault_slot",
+    )
+    .bind(&citizen_id)
+    .fetch_all(&pool)
+    .await
+    .expect("slots");
+    assert_eq!(
+        slots,
+        vec![
+            "google_token-algonizmail.json".to_string(),
+            "google_token-quazardr.json".to_string()
+        ]
+    );
+
+    assert!(crate::card::resource_is_usable("active", 10, true));
+    assert!(!crate::card::resource_is_usable("active", 0, true));
+
+    let _ = sqlx::query("DELETE FROM citizen_card_resources WHERE citizen_id = $1")
+        .bind(&citizen_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM balances WHERE citizen_id = $1")
+        .bind(&citizen_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM citizens WHERE id = $1")
+        .bind(&citizen_id)
+        .execute(&pool)
+        .await;
+}
