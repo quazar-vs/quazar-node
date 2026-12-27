@@ -13,6 +13,7 @@ Commands:
   --cmd usefulness|resolve-handle
   --cmd mail-status|mail-inbox
   --cmd telegram-status|telegram-updates|telegram-send
+  --cmd channels-status
   --cmd reply --parent <topLevelCommentId> --text "..."
   --cmd pending [--channel UC…] [--bootstrap]
   natural language for status/comments/pending/mail/telegram
@@ -29,6 +30,7 @@ Env:
   extra IMAP: svyaznoy/email-<local>.env
   extra OAuth: svyaznoy/google_token-<local>.json
   Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+  QUAZAR_CHANNELS_REGISTRY = …/channels-registry.json (additive; never delete)
 """
 from __future__ import annotations
 
@@ -104,6 +106,51 @@ TELEGRAM_STATE = Path(
         "QUAZAR_SVYAZNOY_TELEGRAM_STATE",
         str(SVYAZNOY_HOME / "telegram_bridge_state.json"),
     )
+)
+CHANNELS_REGISTRY = Path(
+    os.environ.get(
+        "QUAZAR_CHANNELS_REGISTRY",
+        str(SVYAZNOY_HOME / "channels-registry.json"),
+    )
+)
+YOUTUBE_CHANNEL_ENV = Path(
+    os.environ.get("QUAZAR_YOUTUBE_CHANNEL_ENV", "/etc/quazar/youtube-channel.env")
+)
+# Seed only; merge into registry, never delete.
+SEED_YOUTUBE = (
+    {
+        "id": "UCPVLdujPGo8lADsUzuukOhA",
+        "handle": "@algonizm_aya",
+        "title": "Quazar_Aya",
+        "hint": "algonizmail@gmail.com",
+    },
+    {
+        "id": DIGITAL_REPUBLIC_CHANNEL_ID,
+        "handle": "@QuazarDigitalRepublic",
+        "title": "QuazarDigitalRepublic",
+        "hint": "quazardr@gmail.com",
+    },
+    {
+        "id": LEGACY_CHANNEL_ID,
+        "title": "QuazarVS-legacy",
+        "legacy": True,
+    },
+)
+SEED_TELEGRAM = (
+    {
+        "id": "-1005891267552",
+        "username": "quazar_republic",
+        "kind": "channel",
+    },
+    {
+        "id": "-1006016246666",
+        "kind": "discussion",
+        "title": "Квазар Chat",
+    },
+)
+SEED_MAIL = (
+    {"addr": "algonizmail@gmail.com"},
+    {"addr": "quazardr@gmail.com"},
 )
 
 
@@ -192,6 +239,30 @@ def yt_build():
 
     creds = google_creds()
     return build("youtube", "v3", credentials=creds, cache_discovery=False), creds
+
+
+def yt_build_from(path: Path):
+    from googleapiclient.discovery import build
+
+    creds = google_creds(path)
+    return build("youtube", "v3", credentials=creds, cache_discovery=False), creds
+
+
+def classify_channel_error(exc: BaseException) -> str:
+    """invalid_grant / 404 playlist / forbidden — never include token bodies."""
+    msg = str(exc)
+    low = msg.lower()
+    status, reason = http_error_info(exc)
+    compact = (reason or "").lower().replace(" ", "")
+    if "invalid_grant" in low or "revoked" in low:
+        return "invalid_grant"
+    if status == 404 or "notfound" in compact:
+        if "playlist" in low or "playlist" in compact:
+            return "404 playlist"
+        return "404"
+    if status in (401, 403) or "forbidden" in compact:
+        return "forbidden"
+    return (reason or msg)[:120]
 
 
 def cmd_google_account() -> dict:
@@ -2076,6 +2147,551 @@ def cmd_telegram_send(text: str, chat_id: str = "", reply_to: str = "") -> dict:
         return {"ok": False, "cmd": "telegram-send", "error": str(e)[:300]}
 
 
+def _registry_empty() -> dict:
+    return {
+        "version": 1,
+        "youtube": [],
+        "telegram": [],
+        "mail": [],
+    }
+
+
+def load_channels_registry() -> dict:
+    if CHANNELS_REGISTRY.is_file():
+        try:
+            data = json.loads(CHANNELS_REGISTRY.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("version", 1)
+                data.setdefault("youtube", [])
+                data.setdefault("telegram", [])
+                data.setdefault("mail", [])
+                for key in ("youtube", "telegram", "mail"):
+                    if not isinstance(data[key], list):
+                        data[key] = []
+                return data
+        except Exception:
+            pass
+    return _registry_empty()
+
+
+def save_channels_registry(reg: dict) -> None:
+    """Write registry chmod 600. Never logs values beyond ids/handles/addrs."""
+    CHANNELS_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": int(reg.get("version") or 1),
+        "updatedAt": now_iso(),
+        "youtube": list(reg.get("youtube") or []),
+        "telegram": list(reg.get("telegram") or []),
+        "mail": list(reg.get("mail") or []),
+    }
+    tmp = CHANNELS_REGISTRY.with_name(CHANNELS_REGISTRY.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(CHANNELS_REGISTRY)
+    CHANNELS_REGISTRY.chmod(0o600)
+
+
+def _fill_missing(dst: dict, src: dict) -> None:
+    for key, val in src.items():
+        if val in (None, "", [], {}):
+            continue
+        if not dst.get(key):
+            dst[key] = val
+
+
+def _registry_add(bucket: list, key_name: str, key_val: str, meta: dict) -> dict:
+    want = (key_val or "").strip()
+    if not want:
+        raise ValueError("empty registry key")
+    for item in bucket:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get(key_name) or "").strip() == want:
+            _fill_missing(item, meta)
+            return item
+    entry = {key_name: want, **{k: v for k, v in meta.items() if v not in (None, "", [], {})}}
+    entry["addedAt"] = now_iso()
+    bucket.append(entry)
+    return entry
+
+
+def _youtube_ids_from_env_maps(maps: list[dict[str, str]]) -> list[tuple[str, str]]:
+    """Return [(id, title_hint)] from env-like maps. Includes legacy. Additive only."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    primary_title = ""
+    for src in maps:
+        for key in ("YOUTUBE_CHANNEL_TITLE", "QUAZAR_YOUTUBE_CHANNEL_TITLE"):
+            t = (src.get(key) or "").strip()
+            if t and not primary_title:
+                primary_title = t
+    for src in maps:
+        for key in ("YOUTUBE_CHANNEL_ID", "QUAZAR_YOUTUBE_CHANNEL_ID"):
+            cid = (src.get(key) or "").strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                found.append((cid, primary_title))
+        for key in ("YOUTUBE_CHANNEL_IDS", "QUAZAR_YOUTUBE_CHANNEL_IDS"):
+            raw = src.get(key) or ""
+            for part in raw.replace(";", ",").split(","):
+                cid = part.strip()
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    title = primary_title if cid == (src.get("YOUTUBE_CHANNEL_ID") or "").strip() else ""
+                    found.append((cid, title))
+    return found
+
+
+def merge_channels_registry(reg: dict) -> dict:
+    """Seed + env + ALGONISM_MAILBOXES. Only add; never delete."""
+    yt = reg.setdefault("youtube", [])
+    tg = reg.setdefault("telegram", [])
+    mail = reg.setdefault("mail", [])
+    for item in SEED_YOUTUBE:
+        meta = {k: v for k, v in item.items() if k != "id"}
+        _registry_add(yt, "id", str(item["id"]), meta)
+    file_env = _parse_dotenv(YOUTUBE_CHANNEL_ENV)
+    for cid, title in _youtube_ids_from_env_maps([dict(os.environ), file_env]):
+        meta = {"title": title} if title else {}
+        _registry_add(yt, "id", cid, meta)
+    for item in SEED_TELEGRAM:
+        meta = {k: v for k, v in item.items() if k != "id"}
+        _registry_add(tg, "id", str(item["id"]), meta)
+    try:
+        cfg = load_telegram_cfg()
+        chat = (cfg.get("chat") or "").strip()
+        if chat and re.fullmatch(r"-?\d+", chat):
+            _registry_add(tg, "id", chat, {"kind": "channel"})
+    except Exception:
+        pass
+    addrs: list[str] = []
+    for item in SEED_MAIL:
+        addr = (item.get("addr") or "").strip().lower()
+        if addr:
+            addrs.append(addr)
+    for addr in ALGONISM_MAILBOXES:
+        addrs.append(addr)
+    for addr in configured_mailboxes():
+        addrs.append(addr)
+    for addr in addrs:
+        a = (addr or "").strip().lower()
+        if a and "@" in a:
+            _registry_add(mail, "addr", a, {})
+    return reg
+
+
+def _token_is_backup_name(name: str) -> bool:
+    n = (name or "").lower()
+    return ".bak" in n or n.endswith(".bak") or "revoked" in n
+
+
+def discover_google_token_files() -> tuple[list[Path], bool]:
+    """Working OAuth files (deduped, follow symlink). .bak is not a working key."""
+    candidates: list[Path] = []
+    if TOKEN.exists():
+        candidates.append(TOKEN)
+    for folder in (SVYAZNOY_HOME, HOME):
+        try:
+            for p in sorted(folder.glob("google_token-*.json")):
+                if p.is_file():
+                    candidates.append(p)
+        except OSError:
+            pass
+    working: list[Path] = []
+    seen: set[str] = set()
+    for p in candidates:
+        if _token_is_backup_name(p.name):
+            continue
+        try:
+            resolved = str(p.resolve())
+        except OSError:
+            resolved = str(p)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        rp = Path(resolved)
+        working.append(rp if rp.is_file() else p)
+    backup_exists = False
+    for folder in (HOME, SVYAZNOY_HOME):
+        try:
+            for p in folder.iterdir():
+                if p.is_file() and p.name.lower().startswith("google_token") and _token_is_backup_name(p.name):
+                    backup_exists = True
+                    break
+        except OSError:
+            pass
+        if backup_exists:
+            break
+    return working, backup_exists
+
+
+def _youtube_mine_for_token(path: Path) -> dict:
+    """channels.list mine=true for one token. No token body in result."""
+    slot = path.name
+    try:
+        yt, _creds = yt_build_from(path)
+        mine: list[dict] = []
+        page = None
+        while True:
+            req = yt.channels().list(
+                part="id,snippet",
+                mine=True,
+                maxResults=50,
+                **({"pageToken": page} if page else {}),
+            )
+            resp = req.execute()
+            for ch in resp.get("items") or []:
+                cid = (ch.get("id") or "").strip()
+                if not cid:
+                    continue
+                sn = ch.get("snippet") or {}
+                handle = (sn.get("customUrl") or "").strip()
+                if handle and not handle.startswith("@"):
+                    handle = "@" + handle
+                mine.append(
+                    {
+                        "id": cid,
+                        "title": (sn.get("title") or "").strip() or cid,
+                        "handle": handle or None,
+                    }
+                )
+            page = resp.get("nextPageToken")
+            if not page:
+                break
+        return {"slot": slot, "valid": True, "mine": mine, "error": None}
+    except Exception as e:
+        return {
+            "slot": slot,
+            "valid": False,
+            "mine": [],
+            "error": classify_channel_error(e),
+        }
+
+
+def _youtube_public_lookup(yt, cid: str) -> tuple[dict | None, str | None]:
+    try:
+        resp = yt.channels().list(part="id,snippet", id=cid).execute()
+        items = resp.get("items") or []
+        if not items:
+            return None, "404"
+        ch = items[0]
+        sn = ch.get("snippet") or {}
+        handle = (sn.get("customUrl") or "").strip()
+        if handle and not handle.startswith("@"):
+            handle = "@" + handle
+        return {
+            "id": (ch.get("id") or cid).strip(),
+            "title": (sn.get("title") or "").strip(),
+            "handle": handle or None,
+        }, None
+    except Exception as e:
+        return None, classify_channel_error(e)
+
+
+def _check_youtube_registry(reg: dict) -> tuple[list[dict], list[dict], bool]:
+    working, backup_exists = discover_google_token_files()
+    slots: list[dict] = []
+    owned: dict[str, dict] = {}
+    yt_client = None
+    for path in working:
+        info = _youtube_mine_for_token(path)
+        slots.append(
+            {
+                "slot": info["slot"],
+                "valid": info["valid"],
+                "mine": [m["id"] for m in info["mine"]],
+                "error": info["error"],
+            }
+        )
+        if info["valid"] and yt_client is None:
+            try:
+                yt_client, _ = yt_build_from(path)
+            except Exception:
+                yt_client = None
+        for m in info["mine"]:
+            owned[m["id"]] = m
+            _registry_add(
+                reg.setdefault("youtube", []),
+                "id",
+                m["id"],
+                {"title": m.get("title"), "handle": m.get("handle"), "source": "mine"},
+            )
+    rows: list[dict] = []
+    for entry in list(reg.get("youtube") or []):
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or "").strip()
+        if not cid:
+            continue
+        title = (entry.get("title") or "").strip()
+        handle = (entry.get("handle") or "").strip()
+        hint = (entry.get("hint") or "").strip()
+        row = {
+            "id": cid,
+            "handle": handle or None,
+            "title": title or None,
+            "hint": hint or None,
+            "access": None,
+            "error": None,
+        }
+        if cid in owned:
+            meta = owned[cid]
+            _fill_missing(entry, {"title": meta.get("title"), "handle": meta.get("handle")})
+            row["title"] = entry.get("title") or row["title"]
+            row["handle"] = entry.get("handle") or row["handle"]
+            row["access"] = "ok"
+            rows.append(row)
+            continue
+        public = None
+        pub_err = None
+        if yt_client is not None:
+            public, pub_err = _youtube_public_lookup(yt_client, cid)
+        if public:
+            _fill_missing(entry, {"title": public.get("title"), "handle": public.get("handle")})
+            row["title"] = entry.get("title") or row["title"]
+            row["handle"] = entry.get("handle") or row["handle"]
+            expect_owner = bool(hint) or cid != LEGACY_CHANNEL_ID
+            if entry.get("legacy") or cid == LEGACY_CHANNEL_ID:
+                expect_owner = False
+            row["access"] = "auth_needed" if expect_owner else "read_only"
+            row["error"] = None
+        elif pub_err == "404" or (yt_client is not None and not public):
+            row["access"] = "lost"
+            row["error"] = pub_err or "404"
+        else:
+            token_err = next((s["error"] for s in slots if s.get("error")), None)
+            row["access"] = "auth_needed"
+            row["error"] = token_err or "no_token"
+        rows.append(row)
+    return rows, slots, backup_exists
+
+
+def _tg_error_class(exc: BaseException) -> str:
+    msg = str(exc)
+    low = msg.lower()
+    if "403" in msg or "forbidden" in low:
+        return "403"
+    if "400" in msg or "bad request" in low or "chat not found" in low:
+        return "400"
+    return msg[:120]
+
+
+def _check_one_telegram(chat_id: str, username: str, bot_id: int | None) -> dict:
+    access = "lost"
+    status = None
+    title = None
+    err = None
+    looked = (chat_id or "").strip()
+    tries = []
+    if looked:
+        tries.append(looked)
+    uname = (username or "").strip().lstrip("@")
+    if uname:
+        tries.append(f"@{uname}")
+    chat = None
+    last_err = None
+    for target in tries:
+        try:
+            chat = telegram_api("getChat", {"chat_id": target}).get("result") or {}
+            looked = str(chat.get("id") or target)
+            title = str(chat.get("title") or chat.get("username") or "") or None
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            chat = None
+    if chat is None:
+        return {
+            "access": "lost",
+            "status": None,
+            "title": title,
+            "error": _tg_error_class(last_err) if last_err else "400",
+        }
+    if bot_id is None:
+        return {
+            "access": "lost",
+            "status": None,
+            "title": title,
+            "error": "no_bot_id",
+        }
+    try:
+        member = (
+            telegram_api(
+                "getChatMember",
+                {"chat_id": str(looked), "user_id": str(bot_id)},
+            ).get("result")
+            or {}
+        )
+        status = (member.get("status") or "").strip() or None
+        if status in ("creator", "administrator", "member", "restricted"):
+            access = "ok"
+        else:
+            access = "lost"
+            err = status or "not_member"
+    except Exception as e:
+        access = "lost"
+        err = _tg_error_class(e)
+    return {"access": access, "status": status, "title": title, "error": err}
+
+
+def _check_telegram_registry(reg: dict) -> list[dict]:
+    rows: list[dict] = []
+    cfg = load_telegram_cfg()
+    if not cfg.get("token"):
+        for entry in reg.get("telegram") or []:
+            if not isinstance(entry, dict):
+                continue
+            rows.append(
+                {
+                    "id": str(entry.get("id") or ""),
+                    "username": entry.get("username") or None,
+                    "title": entry.get("title") or None,
+                    "kind": entry.get("kind") or None,
+                    "access": "lost",
+                    "error": "telegram not configured",
+                }
+            )
+        return rows
+    bot_id = None
+    try:
+        me = telegram_api("getMe").get("result") or {}
+        bot_id = me.get("id")
+        if bot_id is not None:
+            bot_id = int(bot_id)
+    except Exception:
+        bot_id = None
+    for entry in list(reg.get("telegram") or []):
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or "").strip()
+        username = (entry.get("username") or "").strip()
+        info = _check_one_telegram(cid, username, bot_id)
+        if info.get("title"):
+            _fill_missing(entry, {"title": info["title"]})
+        rows.append(
+            {
+                "id": cid,
+                "username": username or None,
+                "title": entry.get("title") or info.get("title"),
+                "kind": entry.get("kind") or None,
+                "access": info["access"],
+                "status": info.get("status"),
+                "error": info.get("error"),
+            }
+        )
+    return rows
+
+
+def _check_mail_registry(reg: dict) -> list[dict]:
+    rows: list[dict] = []
+    for entry in list(reg.get("mail") or []):
+        if not isinstance(entry, dict):
+            continue
+        addr = (entry.get("addr") or "").strip().lower()
+        if not addr:
+            continue
+        try:
+            tr = _mailbox_transport(addr)
+            if tr.get("ready"):
+                access = "ready"
+                err = None
+            else:
+                access = "no_oauth"
+                err = tr.get("hint") or "no_oauth"
+            rows.append(
+                {
+                    "addr": addr,
+                    "access": access,
+                    "transport": tr.get("transport"),
+                    "error": err,
+                }
+            )
+        except Exception as e:
+            rows.append(
+                {
+                    "addr": addr,
+                    "access": "error",
+                    "transport": None,
+                    "error": classify_channel_error(e),
+                }
+            )
+    return rows
+
+
+def _access_ok_count(rows: list[dict], ok_values: tuple[str, ...]) -> tuple[int, int]:
+    n = len(rows)
+    ok_n = sum(1 for r in rows if (r.get("access") or "") in ok_values)
+    return ok_n, n
+
+
+def _yt_label(row: dict) -> str:
+    return (row.get("title") or row.get("handle") or row.get("id") or "youtube").strip()
+
+
+def _tg_label(row: dict) -> str:
+    return (
+        row.get("title")
+        or (f"@{row['username']}" if row.get("username") else None)
+        or row.get("id")
+        or "telegram"
+    )
+
+
+def cmd_channels_status() -> dict:
+    """Check every registry channel with every available key. Additive registry."""
+    reg = merge_channels_registry(load_channels_registry())
+    youtube_rows, token_slots, backup_exists = _check_youtube_registry(reg)
+    telegram_rows = _check_telegram_registry(reg)
+    mail_rows = _check_mail_registry(reg)
+    try:
+        save_channels_registry(reg)
+    except Exception:
+        pass
+    yt_ok, yt_n = _access_ok_count(youtube_rows, ("ok",))
+    tg_ok, tg_n = _access_ok_count(telegram_rows, ("ok",))
+    mail_ok, mail_n = _access_ok_count(mail_rows, ("ready",))
+    summary = f"yt {yt_ok}/{yt_n} ok, mail {mail_ok}/{mail_n}, tg {tg_ok}/{tg_n}"
+    lines = [f"Каналы Айи: {summary}."]
+    if backup_exists:
+        lines.append("Есть отозванный backup OAuth — не использую как рабочий ключ.")
+    yt_bits = []
+    for row in youtube_rows:
+        acc = row.get("access") or "?"
+        extra = ""
+        if acc == "auth_needed" and row.get("hint"):
+            extra = f", нужен вход {row['hint']}"
+        elif row.get("error") and acc != "ok":
+            extra = f", {row['error']}"
+        yt_bits.append(f"{_yt_label(row)} — {acc}{extra}")
+    if yt_bits:
+        lines.append("YouTube: " + "; ".join(yt_bits) + ".")
+    tg_bits = []
+    for row in telegram_rows:
+        acc = row.get("access") or "?"
+        extra = f" ({row['error']})" if row.get("error") and acc != "ok" else ""
+        tg_bits.append(f"{_tg_label(row)} — {acc}{extra}")
+    if tg_bits:
+        lines.append("Telegram: " + "; ".join(tg_bits) + ".")
+    mail_bits = []
+    for row in mail_rows:
+        acc = row.get("access") or "?"
+        mail_bits.append(f"{row.get('addr')} — {acc}")
+    if mail_bits:
+        lines.append("Почта: " + "; ".join(mail_bits) + ".")
+    return {
+        "ok": True,
+        "cmd": "channels-status",
+        "youtube": youtube_rows,
+        "telegram": telegram_rows,
+        "mail": mail_rows,
+        "summary": summary,
+        "revokedBackupExists": backup_exists,
+        "tokenSlots": token_slots,
+        "registry": str(CHANNELS_REGISTRY),
+        "reply": "\n".join(lines),
+    }
+
+
 def detect_cmd(text: str) -> str:
     low = (text or "").lower().replace("ё", "е")
     if any(
@@ -2091,6 +2707,17 @@ def detect_cmd(text: str) -> str:
         )
     ):
         return "google-account"
+    if any(
+        k in low
+        for k in (
+            "channels-status",
+            "реестр канал",
+            "доступ ко всем канал",
+            "проверка канал",
+            "все каналы",
+        )
+    ):
+        return "channels-status"
     if any(k in low for k in ("телеграм", "telegram", "тг канал", "tg канал")):
         if any(k in low for k in ("статус", "status", "бот")):
             return "telegram-status"
@@ -2161,6 +2788,8 @@ def format_reply(cmd: str, data: dict) -> str:
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
             "(все выданные ящики: algonizmail, quazardr, …). "
             "Telegram — telegram-status, telegram-updates, telegram-send. "
+            "Реестр всех когда-либо данных каналов — channels-status "
+            "(YouTube + Telegram + почта; только добавляет, не забывает). "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
@@ -2171,7 +2800,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         prog="algonism-svyaznoy",
         description="Алгонизм-связной — внешние каналы (YouTube + mail + Telegram); "
-        "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее.",
+        "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее. "
+        "channels-status: реестр всех когда-либо данных каналов.",
     )
     ap.add_argument("text", nargs="*")
     ap.add_argument(
@@ -2192,6 +2822,7 @@ def main() -> int:
             "telegram-status",
             "telegram-updates",
             "telegram-send",
+            "channels-status",
             "usefulness",
             "resolve-handle",
         ],
@@ -2228,6 +2859,8 @@ def main() -> int:
         data = cmd_telegram_updates(limit=args.limit)
     elif cmd == "telegram-send":
         data = cmd_telegram_send(args.reply_text, args.channel, args.parent)
+    elif cmd == "channels-status":
+        data = cmd_channels_status()
     elif cmd == "usefulness":
         data = cmd_usefulness()
     elif cmd == "resolve-handle":
@@ -2262,6 +2895,10 @@ def main() -> int:
     if isinstance(data, dict) and data.get("error"):
         result["ok"] = False
         result["error"] = data["error"]
+    if cmd == "channels-status" and isinstance(data, dict):
+        for key in ("youtube", "telegram", "mail", "summary"):
+            if key in data:
+                result[key] = data[key]
     out(result)
     return 0 if result.get("ok") else 1
 

@@ -1843,6 +1843,70 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
     return reply[:900], first_intro
 
 
+def _channels_access_label(kind: str, item: dict) -> str:
+    if kind == "youtube":
+        return str(item.get("title") or item.get("handle") or item.get("id") or "youtube")
+    if kind == "telegram":
+        uname = item.get("username")
+        return str(item.get("title") or (f"@{uname}" if uname else None) or item.get("id") or "telegram")
+    return str(item.get("addr") or "mail")
+
+
+def process_channels_access(st: dict) -> None:
+    """Periodic registry check via svyaznoy. Chat only if access worsened ok→lost."""
+    now_ts = time.time()
+    last = float(st.get("channels_poll_ts") or 0)
+    interval = float(os.environ.get("QUAZAR_CHANNELS_CHECK_SEC", "1800"))
+    if now_ts - last < interval:
+        return
+    st["channels_poll_ts"] = now_ts
+    save_state(st)
+
+    result = youtube_agent_cmd(["--cmd", "channels-status"], timeout=120)
+    data = result.get("data") if isinstance(result.get("data"), dict) else result
+    if not isinstance(data, dict):
+        data = result if isinstance(result, dict) else {}
+    summary = str(data.get("summary") or result.get("summary") or "").strip()
+    if not result.get("ok") and not summary:
+        log(f"CHANNELS_ACCESS_FAIL {result.get('error') or result.get('reply') or 'empty'}")
+        return
+    log(f"CHANNELS_ACCESS {summary or (result.get('reply') or '')}".strip())
+
+    prev_ok = st.get("channels_access_ok")
+    if not isinstance(prev_ok, dict):
+        prev_ok = {}
+    new_ok: dict[str, bool] = {}
+    lost_names: list[str] = []
+    groups = (
+        ("youtube", data.get("youtube") or result.get("youtube") or [], "id", ("ok",), ("lost", "error")),
+        ("telegram", data.get("telegram") or result.get("telegram") or [], "id", ("ok",), ("lost", "error")),
+        ("mail", data.get("mail") or result.get("mail") or [], "addr", ("ready", "ok"), ("lost", "error")),
+    )
+    for kind, items, key_field, ok_vals, lost_vals in groups:
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ident = str(item.get(key_field) or "").strip()
+            if not ident:
+                continue
+            key = f"{kind}:{ident}"
+            access = str(item.get("access") or "").strip().lower()
+            is_ok = access in ok_vals
+            new_ok[key] = is_ok
+            if prev_ok.get(key) and access in lost_vals:
+                lost_names.append(_channels_access_label(kind, item))
+    st["channels_access_ok"] = new_ok
+    save_state(st)
+    if lost_names:
+        unique = []
+        for name in lost_names:
+            if name not in unique:
+                unique.append(name)
+        send_chat("Нет доступа к каналам: " + ", ".join(unique) + ".")
+
+
 def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
     """Pull events from YouTube agent and react immediately (reply on channel via agent)."""
     now_ts = time.time()
@@ -2844,6 +2908,8 @@ def main() -> None:
         + os.environ.get("QUAZAR_MAIL_POLL_SEC", "45")
         + " telegram_sec="
         + os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45")
+        + " channels_sec="
+        + os.environ.get("QUAZAR_CHANNELS_CHECK_SEC", "1800")
         + " via=algonism-svyaznoy"
     )
     while True:
@@ -2863,6 +2929,10 @@ def main() -> None:
             process_telegram_events(st, or_key, models, chat_key)
         except Exception as e:
             log(f"TELEGRAM_LOOP_ERR {e}")
+        try:
+            process_channels_access(st)
+        except Exception as e:
+            log(f"CHANNELS_LOOP_ERR {e}")
         time.sleep(POLL_SEC)
 
 

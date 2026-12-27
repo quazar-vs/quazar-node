@@ -159,7 +159,17 @@ algonism-svyaznoy --cmd pending
 algonism-svyaznoy --cmd pending --bootstrap
 algonism-svyaznoy --cmd reply --parent <id> --text "…"
 algonism-svyaznoy --cmd scopes
+algonism-svyaznoy --cmd channels-status
 ```
+
+### Реестр каналов (не забывать)
+
+Айя проверяет доступ ко **всем** каналам, которые ей когда-либо давали, не только к текущему OAuth `mine`.
+
+- файл: `/var/lib/quazar/svyaznoy/channels-registry.json` (chmod 600; только добавлять, никогда не удалять);
+- YouTube + Telegram + почта; seed + `YOUTUBE_CHANNEL_ID(S)` + `ALGONISM_MAILBOXES` + `/etc/quazar/youtube-channel.env`;
+- `--cmd channels-status` обходит реестр **всеми** найденными `google_token*.json` (не `.bak`);
+- Секретарь зовёт это раз в `QUAZAR_CHANNELS_CHECK_SEC` (по умолчанию 1800 с), пишет `CHANNELS_ACCESS` в лог; в чат сайта — только если статус **ухудшился** (`ok` → `lost`).
 
 Helpers (без смены имени): `quazar-youtube-status`, `quazar-youtube-my-comments`, …
 
@@ -213,6 +223,7 @@ algonism-svyaznoy --cmd mail-inbox --limit 5
 algonism-svyaznoy --cmd telegram-status
 algonism-svyaznoy --cmd telegram-updates --limit 12
 # ответ в тред: algonism-svyaznoy --cmd telegram-send --channel -100… --text "…" --parent <message_id>
+algonism-svyaznoy --cmd channels-status
 ```
 
 Цикл Секретаря (`quazar-chat-direct`) поллит `telegram-updates` каждые `QUAZAR_TELEGRAM_POLL_SEC` (45 с). При `QUAZAR_TELEGRAM_AUTO_REPLY=1` (по умолчанию) отвечает в канал через связного и кратко зеркалит в чат узла. Анонимный `channel_post` без `fromId` — только в чат сайта, без ответа в Telegram. Без `telegram.env` наблюдение тихо пропускается. Не рестартовать Секретаря, пока файла с токеном нет.
