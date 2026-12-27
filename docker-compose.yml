@@ -98,6 +98,11 @@ services:
       # Empty = unchanged host CLI path (algonism-svyaznoy / quazar-cursor-direct).
       SVYAZNOY_URL: ${SVYAZNOY_URL:-}
       CURSOR_AGENT_URL: ${CURSOR_AGENT_URL:-}
+      QUAZAR_CHAT_HOOK_URL: ${QUAZAR_CHAT_HOOK_URL:-http://host.docker.internal:8749/hooks/chat}
+      QUAZAR_CHAT_HOOK_SECRET: ${QUAZAR_CHAT_HOOK_SECRET:-}
+      QUAZAR_TELEGRAM_WEBHOOK: ${QUAZAR_TELEGRAM_WEBHOOK:-1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy

@@ -520,6 +520,7 @@ async fn insert_portal_message(
     };
 
     crate::channel::notify_user_message(state, &row).await;
+    crate::chat::maybe_wake_secretary_chat(&row);
 
     let state_gossip = state.clone();
     let row_gossip = row.clone();

@@ -12,7 +12,8 @@ Commands:
   --cmd status|comments|watchlist|sync-likes|pending|reply|scopes|help
   --cmd usefulness|resolve-handle
   --cmd mail-status|mail-inbox
-  --cmd telegram-status|telegram-updates|telegram-send|telegram-profile-update
+  --cmd telegram-status|telegram-updates|telegram-handle-update|telegram-send
+  --cmd telegram-set-webhook|telegram-webhook-info|telegram-profile-update
   --cmd channels-status
   --cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]
   --cmd channel-update --channel UC… [--text FOOTER]
@@ -34,7 +35,8 @@ Env:
   always: algonizmail@gmail.com + quazardr@gmail.com
   extra IMAP: svyaznoy/email-<local>.env
   extra OAuth: svyaznoy/google_token-<local>.json
-  Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+  Telegram: /var/lib/quazar/svyaznoy/telegram.env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+            TELEGRAM_WEBHOOK_SECRET — for setWebhook secret_token; never commit)
   QUAZAR_CHANNELS_REGISTRY = …/channels-registry.json (additive; never delete)
 """
 from __future__ import annotations
@@ -792,7 +794,7 @@ def list_upload_videos(yt, uploads_playlist_id: str) -> tuple[list[str], list[di
 
 
 def collect_pending(
-    yt, my_id: str, uploads_playlist_id: str, st: dict
+    yt, my_id: str, uploads_playlist_id: str, st: dict, video_id: str = ""
 ) -> tuple[list[dict], list[dict]]:
     """New foreign tops under our videos + replies that are for Aya.
 
@@ -809,6 +811,9 @@ def collect_pending(
     replied = dict(st.get("repliedTo") or {})
     pending: list[dict] = []
     vids, skipped = list_upload_videos(yt, uploads_playlist_id)
+    want_vid = (video_id or "").strip()
+    if want_vid:
+        vids = [want_vid] if want_vid in vids else [want_vid]
 
     for vid in vids:
         page = None
@@ -1238,7 +1243,7 @@ def cmd_usefulness() -> dict:
         return {"ok": False, "cmd": "usefulness", "error": classify_auth_error(e)}
 
 
-def cmd_pending(bootstrap: bool = False, channel_id: str = "") -> dict:
+def cmd_pending(bootstrap: bool = False, channel_id: str = "", video_id: str = "") -> dict:
     try:
         yt, _creds = yt_build()
         channels = list_watch_channels(yt)
@@ -1256,6 +1261,14 @@ def cmd_pending(bootstrap: bool = False, channel_id: str = "") -> dict:
                         "error": f"канал {want} недоступен этому OAuth",
                     }
         st = load_state()
+        want_vid = (video_id or "").strip()
+        if want_vid and channels:
+            booted = [
+                c
+                for c in channels
+                if channel_watch_state(st, c["id"]).get("bootstrappedAt")
+            ]
+            channels = (booted or channels)[:1]
         all_pending: list[dict] = []
         skipped_all: list[dict] = []
         inbox_paths: list[str] = []
@@ -1265,7 +1278,7 @@ def cmd_pending(bootstrap: bool = False, channel_id: str = "") -> dict:
             try:
                 slot = channel_watch_state(st, ch["id"])
                 need_boot = bootstrap or not slot.get("bootstrappedAt")
-                if need_boot:
+                if need_boot and not want_vid:
                     seen_n, skipped = bootstrap_seen(yt, ch["uploadsPlaylistId"], slot)
                     slot["bootstrappedAt"] = now_iso()
                     slot["title"] = ch.get("title")
@@ -1282,7 +1295,7 @@ def cmd_pending(bootstrap: bool = False, channel_id: str = "") -> dict:
                     )
                     continue
                 pending, skipped = collect_pending(
-                    yt, ch["id"], ch["uploadsPlaylistId"], slot
+                    yt, ch["id"], ch["uploadsPlaylistId"], slot, video_id=video_id
                 )
                 for p in pending:
                     p["watchChannelId"] = ch["id"]
@@ -1948,7 +1961,24 @@ def load_telegram_cfg() -> dict[str, str]:
         or cfg.get("TELEGRAM_PROXY")
         or ""
     ).strip()
-    return {"token": token, "chat": chat, "proxy": proxy}
+    webhook_secret = (
+        os.environ.get("TELEGRAM_WEBHOOK_SECRET")
+        or os.environ.get("QUAZAR_TELEGRAM_WEBHOOK_SECRET")
+        or cfg.get("TELEGRAM_WEBHOOK_SECRET")
+        or ""
+    ).strip()
+    webhook_url = (
+        os.environ.get("QUAZAR_TELEGRAM_WEBHOOK_URL")
+        or cfg.get("TELEGRAM_WEBHOOK_URL")
+        or "https://quazar.website/hooks/telegram"
+    ).strip()
+    return {
+        "token": token,
+        "chat": chat,
+        "proxy": proxy,
+        "webhook_secret": webhook_secret,
+        "webhook_url": webhook_url,
+    }
 
 
 def load_telegram_state() -> dict:
@@ -2124,6 +2154,118 @@ def cmd_telegram_status() -> dict:
         }
 
 
+TELEGRAM_WEBHOOK_ALLOWED_UPDATES = [
+    "message",
+    "edited_message",
+    "channel_post",
+    "callback_query",
+]
+
+
+def normalize_telegram_update(
+    upd: dict,
+    bot_id: int | None,
+    chat_filter: str,
+) -> dict | None:
+    """Turn one Bot API update into the secretary/svyaznoy event shape.
+
+    Shared by getUpdates poll and webhook `--cmd telegram-handle-update`.
+    Never includes the bot token. Returns None if the update is ours/a bot
+    or does not match the optional chat filter.
+    """
+    if not isinstance(upd, dict):
+        return None
+    uid = int(upd.get("update_id") or 0)
+    cq = upd.get("callback_query") if isinstance(upd.get("callback_query"), dict) else None
+    post: dict | None = None
+    kind = "message"
+    frm: dict = {}
+    text = ""
+    if cq is not None:
+        post = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+        frm = cq.get("from") if isinstance(cq.get("from"), dict) else {}
+        text = str(cq.get("data") or "").strip()
+        kind = "callback_query"
+        if not isinstance(post, dict):
+            post = {}
+    else:
+        if upd.get("channel_post") or upd.get("edited_channel_post"):
+            kind = "channel_post"
+            post = upd.get("channel_post") or upd.get("edited_channel_post")
+        elif upd.get("message") or upd.get("edited_message"):
+            kind = "message"
+            post = upd.get("message") or upd.get("edited_message")
+        if not isinstance(post, dict):
+            return None
+        frm = post.get("from") if isinstance(post.get("from"), dict) else {}
+        text = (post.get("text") or post.get("caption") or "").strip()
+    from_id = frm.get("id")
+    is_bot = bool(frm.get("is_bot"))
+    if is_bot:
+        return None
+    if bot_id is not None and from_id is not None:
+        try:
+            if int(from_id) == bot_id:
+                return None
+        except (TypeError, ValueError):
+            pass
+    chat = post.get("chat") or {}
+    if not isinstance(chat, dict):
+        chat = {}
+    chat_id = _tg_chat_id(post) if post else str(chat.get("id") or "")
+    username = str(chat.get("username") or "")
+    if not _tg_matches(chat_filter, chat_id, username):
+        return None
+    reply_to = (
+        post.get("reply_to_message")
+        if isinstance(post.get("reply_to_message"), dict)
+        else {}
+    )
+    rt_from = reply_to.get("from") if isinstance(reply_to.get("from"), dict) else {}
+    rt_from_id = rt_from.get("id")
+    rt_username = str(rt_from.get("username") or "")
+    rt_is_bot = bool(rt_from.get("is_bot"))
+    reply_to_us = False
+    if bot_id is not None and rt_from_id is not None:
+        try:
+            reply_to_us = int(rt_from_id) == int(bot_id)
+        except (TypeError, ValueError):
+            reply_to_us = False
+    if rt_username.lower() in {"aiya_quazar", "aiya_quazar_bot"}:
+        reply_to_us = True
+    return {
+        "updateId": uid,
+        "kind": kind,
+        "chatId": chat_id,
+        "chatType": chat.get("type") or "",
+        "chatTitle": chat.get("title") or chat.get("username") or chat_id,
+        "from": (frm.get("username") or frm.get("first_name") or ""),
+        "fromUsername": frm.get("username") or "",
+        "fromFirstName": frm.get("first_name") or "",
+        "fromId": str(from_id) if from_id is not None else "",
+        "isBot": is_bot,
+        "text": text,
+        "date": post.get("date") if post else None,
+        "messageId": post.get("message_id") if post else None,
+        "replyToMessageId": reply_to.get("message_id"),
+        "replyToIsBot": rt_is_bot,
+        "replyToUsername": rt_username,
+        "replyToFromId": str(rt_from_id) if rt_from_id is not None else "",
+        "replyToFromUs": reply_to_us,
+    }
+
+
+def _telegram_webhook_url_active() -> str:
+    """Return configured webhook URL from getWebhookInfo, else empty. Never logs token."""
+    try:
+        info = telegram_api("getWebhookInfo").get("result") or {}
+    except Exception:
+        return ""
+    if not isinstance(info, dict):
+        return ""
+    return str(info.get("url") or "").strip()
+
+
 def cmd_telegram_updates(limit: int = 20) -> dict:
     cfg = load_telegram_cfg()
     if not cfg["token"]:
@@ -2135,6 +2277,17 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
             "count": 0,
             "reply": "Telegram не настроен — пропускаю наблюдение канала.",
         }
+    hook_url = _telegram_webhook_url_active()
+    if hook_url:
+        return {
+            "ok": True,
+            "cmd": "telegram-updates",
+            "configured": True,
+            "webhook": True,
+            "updates": [],
+            "count": 0,
+            "reply": "Telegram webhook активен — getUpdates не вызываю (иначе 409).",
+        }
     st = load_telegram_state()
     offset = int(st.get("offset") or 0)
     bot_id = ensure_telegram_bot_id(st)
@@ -2144,18 +2297,15 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
             {
                 "offset": str(offset),
                 "timeout": "0",
-                "allowed_updates": json.dumps(
-                    [
-                        "message",
-                        "edited_message",
-                        "channel_post",
-                        "edited_channel_post",
-                    ]
-                ),
+                "allowed_updates": json.dumps(TELEGRAM_WEBHOOK_ALLOWED_UPDATES),
             },
         )
     except Exception as e:
-        return {"ok": False, "cmd": "telegram-updates", "error": str(e)[:300]}
+        return {
+            "ok": False,
+            "cmd": "telegram-updates",
+            "error": _tg_redact(str(e)),
+        }
     raw = payload.get("result") or []
     if not isinstance(raw, list):
         raw = []
@@ -2168,75 +2318,10 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
         uid = int(upd.get("update_id") or 0)
         if uid >= max_id:
             max_id = uid + 1
-        post = (
-            upd.get("channel_post")
-            or upd.get("edited_channel_post")
-            or upd.get("message")
-            or upd.get("edited_message")
-        )
-        if not isinstance(post, dict):
+        item = normalize_telegram_update(upd, bot_id, chat_filter)
+        if item is None:
             continue
-        frm = post.get("from") if isinstance(post.get("from"), dict) else {}
-        from_id = frm.get("id")
-        is_bot = bool(frm.get("is_bot"))
-        if is_bot:
-            continue
-        if bot_id is not None and from_id is not None:
-            try:
-                if int(from_id) == bot_id:
-                    continue
-            except (TypeError, ValueError):
-                pass
-        chat = post.get("chat") or {}
-        chat_id = _tg_chat_id(post)
-        username = str(chat.get("username") or "")
-        if not _tg_matches(chat_filter, chat_id, username):
-            continue
-        text = (post.get("text") or post.get("caption") or "").strip()
-        kind = (
-            "channel_post"
-            if upd.get("channel_post") or upd.get("edited_channel_post")
-            else "message"
-        )
-        reply_to = (
-            post.get("reply_to_message")
-            if isinstance(post.get("reply_to_message"), dict)
-            else {}
-        )
-        rt_from = reply_to.get("from") if isinstance(reply_to.get("from"), dict) else {}
-        rt_from_id = rt_from.get("id")
-        rt_username = str(rt_from.get("username") or "")
-        rt_is_bot = bool(rt_from.get("is_bot"))
-        reply_to_us = False
-        if bot_id is not None and rt_from_id is not None:
-            try:
-                reply_to_us = int(rt_from_id) == int(bot_id)
-            except (TypeError, ValueError):
-                reply_to_us = False
-        if rt_username.lower() in {"aiya_quazar", "aiya_quazar_bot"}:
-            reply_to_us = True
-        updates.append(
-            {
-                "updateId": uid,
-                "kind": kind,
-                "chatId": chat_id,
-                "chatType": chat.get("type") or "",
-                "chatTitle": chat.get("title") or chat.get("username") or chat_id,
-                "from": (frm.get("username") or frm.get("first_name") or ""),
-                "fromUsername": frm.get("username") or "",
-                "fromFirstName": frm.get("first_name") or "",
-                "fromId": str(from_id) if from_id is not None else "",
-                "isBot": is_bot,
-                "text": text,
-                "date": post.get("date"),
-                "messageId": post.get("message_id"),
-                "replyToMessageId": reply_to.get("message_id"),
-                "replyToIsBot": rt_is_bot,
-                "replyToUsername": rt_username,
-                "replyToFromId": str(rt_from_id) if rt_from_id is not None else "",
-                "replyToFromUs": reply_to_us,
-            }
-        )
+        updates.append(item)
         if len(updates) >= max(1, min(limit, 50)):
             break
     st["offset"] = max_id
@@ -2246,6 +2331,7 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
         "ok": True,
         "cmd": "telegram-updates",
         "configured": True,
+        "webhook": False,
         "updates": updates,
         "count": len(updates),
         "offset": max_id,
@@ -2257,6 +2343,139 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
             else "Telegram: новых постов нет."
         ),
     }
+
+
+def cmd_telegram_handle_update(raw: str) -> dict:
+    """Parse one Bot API update JSON (webhook body) without getUpdates."""
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": True,
+            "cmd": "telegram-handle-update",
+            "configured": False,
+            "updates": [],
+            "count": 0,
+            "reply": "Telegram не настроен.",
+        }
+    try:
+        payload = json.loads(raw or "")
+    except json.JSONDecodeError as e:
+        return {
+            "ok": False,
+            "cmd": "telegram-handle-update",
+            "error": f"invalid json: {e}",
+        }
+    items: list = []
+    if isinstance(payload, dict) and payload.get("update_id") is not None:
+        items = [payload]
+    elif isinstance(payload, dict) and isinstance(payload.get("result"), list):
+        items = payload["result"]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return {
+            "ok": False,
+            "cmd": "telegram-handle-update",
+            "error": "expected update object or list",
+        }
+    st = load_telegram_state()
+    bot_id = ensure_telegram_bot_id(st)
+    chat_filter = cfg["chat"]
+    updates: list[dict] = []
+    for upd in items:
+        item = normalize_telegram_update(upd, bot_id, chat_filter)
+        if item is not None:
+            updates.append(item)
+    return {
+        "ok": True,
+        "cmd": "telegram-handle-update",
+        "configured": True,
+        "updates": updates,
+        "count": len(updates),
+        "reply": f"Telegram webhook: разобрано обновлений — {len(updates)}.",
+    }
+
+
+def cmd_telegram_set_webhook() -> dict:
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": False,
+            "cmd": "telegram-set-webhook",
+            "error": "telegram not configured (svyaznoy/telegram.env)",
+        }
+    secret = cfg.get("webhook_secret") or ""
+    url = cfg.get("webhook_url") or "https://quazar.website/hooks/telegram"
+    if not secret:
+        return {
+            "ok": False,
+            "cmd": "telegram-set-webhook",
+            "error": "TELEGRAM_WEBHOOK_SECRET missing in telegram.env",
+        }
+    try:
+        telegram_api(
+            "setWebhook",
+            {
+                "url": url,
+                "secret_token": secret,
+                "allowed_updates": json.dumps(TELEGRAM_WEBHOOK_ALLOWED_UPDATES),
+                "drop_pending_updates": "false",
+            },
+        )
+        info = telegram_api("getWebhookInfo").get("result") or {}
+        pending = info.get("pending_update_count") if isinstance(info, dict) else None
+        got_url = str((info or {}).get("url") or "") if isinstance(info, dict) else ""
+        return {
+            "ok": True,
+            "cmd": "telegram-set-webhook",
+            "url": got_url or url,
+            "pendingUpdateCount": pending,
+            "reply": (
+                f"Telegram setWebhook ok url={got_url or url} "
+                f"pending={pending}."
+            ),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "cmd": "telegram-set-webhook",
+            "error": _tg_redact(str(e)),
+        }
+
+
+def cmd_telegram_webhook_info() -> dict:
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": False,
+            "cmd": "telegram-webhook-info",
+            "error": "telegram not configured (svyaznoy/telegram.env)",
+        }
+    try:
+        info = telegram_api("getWebhookInfo").get("result") or {}
+        if not isinstance(info, dict):
+            info = {}
+        url = str(info.get("url") or "")
+        pending = info.get("pending_update_count")
+        last_err = info.get("last_error_message") or ""
+        return {
+            "ok": True,
+            "cmd": "telegram-webhook-info",
+            "url": url,
+            "pendingUpdateCount": pending,
+            "hasCustomCertificate": bool(info.get("has_custom_certificate")),
+            "allowedUpdates": info.get("allowed_updates"),
+            "lastErrorMessage": _tg_redact(str(last_err)) if last_err else None,
+            "reply": (
+                f"Telegram webhook url={url or '(empty)'} pending={pending}."
+            ),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "cmd": "telegram-webhook-info",
+            "error": _tg_redact(str(e)),
+        }
 
 
 def cmd_telegram_send(text: str, chat_id: str = "", reply_to: str = "") -> dict:
@@ -4913,7 +5132,8 @@ def format_reply(cmd: str, data: dict) -> str:
             "comment-delete, scopes, "
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
             "(все выданные ящики: algonizmail, quazardr, …). "
-            "Telegram — telegram-status, telegram-updates, telegram-send, "
+            "Telegram — telegram-status, telegram-updates, telegram-handle-update, "
+            "telegram-set-webhook, telegram-webhook-info, telegram-send, "
             "telegram-profile-update (описание канала/чата, бот, пин «о канале», "
             "один пост связи; без дублей, title не менять). "
             "Реестр всех когда-либо данных каналов — channels-status "
@@ -4958,6 +5178,9 @@ def main() -> int:
             "mail-inbox",
             "telegram-status",
             "telegram-updates",
+            "telegram-handle-update",
+            "telegram-set-webhook",
+            "telegram-webhook-info",
             "telegram-send",
             "telegram-profile-update",
             "channels-status",
@@ -4987,7 +5210,13 @@ def main() -> int:
     elif cmd == "scopes":
         data = cmd_scopes()
     elif cmd == "pending":
-        data = cmd_pending(bootstrap=args.bootstrap, channel_id=args.channel)
+        video_id = ""
+        parent = (args.parent or "").strip()
+        if parent and not parent.startswith("UC") and len(parent) >= 6:
+            video_id = parent
+        data = cmd_pending(
+            bootstrap=args.bootstrap, channel_id=args.channel, video_id=video_id
+        )
     elif cmd == "reply":
         data = cmd_reply(args.parent, args.reply_text, args.source_comment or None)
     elif cmd == "comment-delete":
@@ -5000,6 +5229,15 @@ def main() -> int:
         data = cmd_telegram_status()
     elif cmd == "telegram-updates":
         data = cmd_telegram_updates(limit=args.limit)
+    elif cmd == "telegram-handle-update":
+        raw = (args.reply_text or "").strip()
+        if not raw:
+            raw = sys.stdin.read()
+        data = cmd_telegram_handle_update(raw)
+    elif cmd == "telegram-set-webhook":
+        data = cmd_telegram_set_webhook()
+    elif cmd == "telegram-webhook-info":
+        data = cmd_telegram_webhook_info()
     elif cmd == "telegram-send":
         data = cmd_telegram_send(args.reply_text, args.channel, args.parent)
     elif cmd == "telegram-profile-update":

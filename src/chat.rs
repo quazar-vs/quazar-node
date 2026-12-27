@@ -24,6 +24,16 @@ use crate::AppState;
 pub const MAX_MESSAGE_LEN: usize = 2000;
 pub const SYSTEM_BOT_ID: &str = "system_bot";
 pub const SYSTEM_BOT_NAME: &str = "Квазар";
+const SECRETARY_CHAT_NAMES: &[&str] = &[
+    SYSTEM_BOT_NAME,
+    "Айя",
+    "Секретарь Квазар",
+    "Секретарь",
+    "Алгонизм",
+    "Secretary",
+    "aiya",
+    "secretary",
+];
 /// Sentinel citizen that owns the single shared (room) chat session.
 pub const ROOM_OWNER_ID: &str = "quazar_chat";
 pub const ROOM_OWNER_NAME: &str = "Общий чат";
@@ -295,6 +305,64 @@ pub async fn insert_gossip_message(
     } else {
         Ok(GossipInsertResult::AlreadyExists)
     }
+}
+
+/// True for Айя / system_bot rows — do not wake the secretary on her own send_chat.
+pub fn is_aiya_chat_author(citizen_id: &str, citizen_name: &str) -> bool {
+    if citizen_id == SYSTEM_BOT_ID {
+        return true;
+    }
+    let name = citizen_name.trim();
+    SECRETARY_CHAT_NAMES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name) || *n == name)
+}
+
+/// Fire-and-forget HTTP wake to the secretary hook (loopback / docker gateway).
+/// Skips Айя's own messages so send_chat cannot loop.
+pub fn maybe_wake_secretary_chat(row: &ChatMessageRow) {
+    if is_aiya_chat_author(&row.citizen_id, &row.citizen_name) {
+        return;
+    }
+    let url = std::env::var("QUAZAR_CHAT_HOOK_URL").unwrap_or_else(|_| {
+        "http://127.0.0.1:8749/hooks/chat".to_string()
+    });
+    let url = url.trim().to_string();
+    if url.is_empty() || url == "0" || url == "off" {
+        return;
+    }
+    let secret = std::env::var("QUAZAR_CHAT_HOOK_SECRET").unwrap_or_default();
+    let message_id = row.id.clone();
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "HOOK_CHAT client");
+                return;
+            }
+        };
+        let mut req = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .json(&serde_json::json!({ "id": message_id, "message_id": message_id }));
+        if !secret.is_empty() {
+            req = req.header("X-Quazar-Chat-Hook-Secret", secret);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    tracing::info!(message_id = %message_id, %status, "HOOK_CHAT wake");
+                } else {
+                    tracing::warn!(message_id = %message_id, %status, "HOOK_CHAT wake rejected");
+                }
+            }
+            Err(e) => tracing::warn!(message_id = %message_id, error = %e, "HOOK_CHAT wake failed"),
+        }
+    });
 }
 
 pub fn validate_message_content(content: &str) -> Result<String, ChatError> {
@@ -797,6 +865,7 @@ pub async fn send_message(
     };
 
     crate::channel::notify_user_message(&state, &row).await;
+    maybe_wake_secretary_chat(&row);
 
     let state_gossip = state.clone();
     let row_gossip = row.clone();
@@ -1451,6 +1520,15 @@ mod tests {
     fn validate_message_rejects_empty() {
         assert!(validate_message_content("").is_err());
         assert!(validate_message_content("   ").is_err());
+    }
+
+    #[test]
+    fn aiya_chat_author_skips_secretary_and_bot() {
+        assert!(is_aiya_chat_author(SYSTEM_BOT_ID, "кто угодно"));
+        assert!(is_aiya_chat_author("citizen-1", "Айя"));
+        assert!(is_aiya_chat_author("citizen-1", "Квазар"));
+        assert!(is_aiya_chat_author("citizen-1", "Секретарь Квазар"));
+        assert!(!is_aiya_chat_author("citizen-1", "Иван"));
     }
 
     #[test]

@@ -82,6 +82,7 @@ pub async fn receive_gossip_chat_message(
     match chat::insert_gossip_message(&state.db, &message).await {
         Ok(chat::GossipInsertResult::Inserted) => {
             crate::channel::notify_chat_message(state, &message, None).await;
+            crate::chat::maybe_wake_secretary_chat(&message);
             Ok(ApiResponse::success(serde_json::json!({
                 "id": message.id,
                 "message": "Chat message accepted"

@@ -435,7 +435,19 @@ async fn dispatch_watch(resource_type: &str) -> String {
     let cmd = match resource_type {
         "youtube" => "pending",
         "email" => "mail-inbox",
-        "telegram" => "telegram-updates",
+        "telegram" => {
+            let webhook = std::env::var("QUAZAR_TELEGRAM_WEBHOOK")
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    v != "0" && v != "false" && v != "no" && v != "off"
+                })
+                .unwrap_or(true);
+            if webhook {
+                "telegram-status"
+            } else {
+                "telegram-updates"
+            }
+        }
         _ => return "no_watch".to_string(),
     };
     let agent = std::env::var("QUAZAR_SVYAZNOY_AGENT")

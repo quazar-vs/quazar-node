@@ -9,16 +9,21 @@ Explicit Cursor/agent asks → local Cursor agent (direct, no Paperclip), then r
 from __future__ import annotations
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from xml.etree import ElementTree as ET
 import sys
 _legacy_lib = Path(os.environ.get("QUAZAR_LEGACY_HERMES_LIB", "/root/.hermes/lib"))
 if _legacy_lib.is_dir():
@@ -96,6 +101,16 @@ AIYA_ALIASES = {
 }
 SECRETARY_ALIASES = AIYA_ALIASES  # history: old secretary rows still count as Айя
 POLL_SEC = float(os.environ.get("QUAZAR_DIRECT_POLL", "2"))
+CHAT_FALLBACK_SEC = float(os.environ.get("QUAZAR_CHAT_FALLBACK_SEC", "60"))
+HOOK_BIND = (os.environ.get("QUAZAR_HOOK_BIND") or "127.0.0.1:8749").strip()
+YOUTUBE_HUB = "https://pubsubhubbub.appspot.com/subscribe"
+YOUTUBE_HUBBUB_CALLBACK = (
+    os.environ.get("QUAZAR_YOUTUBE_HUBBUB_CALLBACK") or "https://quazar.website/hooks/youtube"
+).strip()
+YOUTUBE_HUBBUB_CHANNELS = [
+    "UCPVLdujPGo8lADsUzuukOhA",  # Quazar_Aya
+    "UCTpUCMrMzeSMw50tGyEENlw",  # QuazarDigitalRepublic
+]
 CONTEXT_N = int(os.environ.get("QUAZAR_DIRECT_CONTEXT", "8"))
 # Idle keep-alive for dialogue: stay "awake" ≥10 minutes after last activity.
 IDLE_KEEPALIVE_SEC = max(600, int(os.environ.get("QUAZAR_CHAT_IDLE_KEEPALIVE_SEC", "600")))
@@ -1728,7 +1743,7 @@ def ask_youtube(text: str, citizen: str) -> dict:
         return {"ok": False, "error": str(e)[:300]}
 
 
-def youtube_agent_cmd(args: list[str], timeout: int = 320) -> dict:
+def youtube_agent_cmd(args: list[str], timeout: int = 320, stdin_text: str | None = None) -> dict:
     """Subprocess only → algonism-svyaznoy (no direct Google/IMAP in Secretary)."""
     if not SVYAZNOY_BIN.exists():
         return {"ok": False, "error": f"svyaznoy agent missing: {SVYAZNOY_BIN}"}
@@ -1737,6 +1752,7 @@ def youtube_agent_cmd(args: list[str], timeout: int = 320) -> dict:
             _youtube_agent_argv(*args),
             capture_output=True,
             text=True,
+            input=stdin_text,
             timeout=timeout,
             env={
                 **os.environ,
@@ -2028,17 +2044,23 @@ def process_channels_access(st: dict) -> None:
     _ask_pending_video_access_once(pending)
 
 
-def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
+def process_youtube_events(
+    st: dict, or_key: str, models: list[str], video_id: str = "", force: bool = False
+) -> None:
     """Pull events from YouTube agent and react immediately (reply on channel via agent)."""
-    now_ts = time.time()
-    last = float(st.get("youtube_poll_ts") or 0)
-    interval = float(os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "60"))
-    if now_ts - last < interval:
-        return
-    st["youtube_poll_ts"] = now_ts
-    save_state(st)
+    if not force:
+        now_ts = time.time()
+        last = float(st.get("youtube_poll_ts") or 0)
+        interval = float(os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "60"))
+        if now_ts - last < interval:
+            return
+        st["youtube_poll_ts"] = now_ts
+        save_state(st)
 
-    result = youtube_agent_cmd(["--cmd", "pending"], timeout=300)
+    cmd = ["--cmd", "pending"]
+    if video_id:
+        cmd.extend(["--parent", str(video_id)])
+    result = youtube_agent_cmd(cmd, timeout=300)
     if not result.get("ok"):
         log(f"YOUTUBE_PENDING_FAIL {result.get('error')}")
         return
@@ -2046,6 +2068,7 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
     pending = data.get("pending") if isinstance(data, dict) else None
     if not isinstance(pending, list):
         pending = result.get("pending") if isinstance(result.get("pending"), list) else []
+    log(f"YOUTUBE_POLL n={len(pending) if isinstance(pending, list) else 0}")
     if not pending:
         return
 
@@ -2320,35 +2343,25 @@ def process_mail_events(st: dict, chat_key: str) -> None:
     save_state(st)
 
 
-def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: str = "") -> None:
-    """Poll Telegram via svyaznoy; reply in the channel (Secretary brain), mirror to site chat."""
-    now_ts = time.time()
-    last = float(st.get("telegram_poll_ts") or 0)
-    interval = float(os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45"))
-    if now_ts - last < interval:
-        return
-    st["telegram_poll_ts"] = now_ts
-    save_state(st)
+def _telegram_webhook_on() -> bool:
+    v = (os.environ.get("QUAZAR_TELEGRAM_WEBHOOK") or "1").strip().lower()
+    return v not in ("0", "false", "no", "off")
 
-    result = youtube_agent_cmd(["--cmd", "telegram-updates", "--limit", "12"], timeout=40)
-    if not result.get("ok"):
-        err = str(result.get("error") or result.get("reply") or "")
-        if "not configured" in err.lower() or "не настроен" in err.lower():
-            return
-        log(f"TELEGRAM_POLL_FAIL {err[:200]}")
-        return
-    data = result.get("data") if isinstance(result.get("data"), dict) else result
-    if not isinstance(data, dict):
-        data = {}
-    if data.get("configured") is False:
-        return
-    updates = data.get("updates") if isinstance(data.get("updates"), list) else None
-    if not isinstance(updates, list):
-        updates = result.get("updates") if isinstance(result.get("updates"), list) else []
+
+def handle_telegram_items(
+    st: dict,
+    updates: list,
+    or_key: str,
+    models: list[str],
+    chat_key: str = "",
+    *,
+    from_webhook: bool = False,
+) -> None:
+    """Reply to already-normalized Telegram updates (poll or webhook)."""
     if not isinstance(updates, list):
         updates = []
 
-    if not st.get("telegram_bootstrapped"):
+    if not from_webhook and not st.get("telegram_bootstrapped"):
         st["telegram_bootstrapped"] = True
         st["telegram_seen_ids"] = [
             str(u.get("updateId"))
@@ -2359,6 +2372,7 @@ def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: 
         log(f"TELEGRAM_BOOTSTRAP seen={len(st['telegram_seen_ids'])}")
         return
 
+    st["telegram_bootstrapped"] = True
     seen = list(st.get("telegram_seen_ids") or [])
     seen_set = set(seen)
     max_n = int(os.environ.get("QUAZAR_TELEGRAM_REACT_MAX", "3"))
@@ -2466,6 +2480,42 @@ def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: 
             log(f"TELEGRAM_REPLY_FAIL {posted.get('error')}")
     st["telegram_seen_ids"] = list(seen_set)[-400:]
     save_state(st)
+
+
+def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: str = "") -> None:
+    """Poll Telegram via svyaznoy only when webhook is off (getUpdates 409 otherwise)."""
+    if _telegram_webhook_on():
+        return
+    now_ts = time.time()
+    last = float(st.get("telegram_poll_ts") or 0)
+    interval = float(os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45"))
+    if now_ts - last < interval:
+        return
+    st["telegram_poll_ts"] = now_ts
+    save_state(st)
+    log("TELEGRAM_POLL getUpdates")
+
+    result = youtube_agent_cmd(["--cmd", "telegram-updates", "--limit", "12"], timeout=40)
+    if not result.get("ok"):
+        err = str(result.get("error") or result.get("reply") or "")
+        if "not configured" in err.lower() or "не настроен" in err.lower():
+            return
+        log(f"TELEGRAM_POLL_FAIL {err[:200]}")
+        return
+    data = result.get("data") if isinstance(result.get("data"), dict) else result
+    if not isinstance(data, dict):
+        data = {}
+    if data.get("configured") is False:
+        return
+    if data.get("webhook"):
+        log("TELEGRAM_POLL skipped webhook-active")
+        return
+    updates = data.get("updates") if isinstance(data.get("updates"), list) else None
+    if not isinstance(updates, list):
+        updates = result.get("updates") if isinstance(result.get("updates"), list) else []
+    if not isinstance(updates, list):
+        updates = []
+    handle_telegram_items(st, updates, or_key, models, chat_key, from_webhook=False)
 
 
 def youtube_chat_status(result: dict) -> str:
@@ -3026,6 +3076,381 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
         log("SEND_FAIL")
 
 
+_LOOP_LOCK = threading.Lock()
+_WAKE = threading.Event()
+_CHAT_WAKE = threading.Event()
+_TG_QUEUE: list[str] = []
+_YT_QUEUE: list[str] = []
+
+
+def _read_secret_file(path: str | Path) -> str:
+    p = Path(path)
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _dotenv_key(path: Path, key: str) -> str:
+    """Read one KEY from a dotenv. Never returns other keys (token stays unused)."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, _, val = s.partition("=")
+        if k.strip() == key:
+            return val.strip().strip("'").strip('"')
+    return ""
+
+
+def telegram_webhook_secret() -> str:
+    env = (os.environ.get("QUAZAR_TELEGRAM_WEBHOOK_SECRET") or "").strip()
+    if env:
+        return env
+    f = (os.environ.get("QUAZAR_TELEGRAM_WEBHOOK_SECRET_FILE") or "").strip()
+    if f:
+        s = _read_secret_file(f)
+        if s:
+            return s
+    default_file = Path("/var/lib/quazar/secrets/telegram-webhook-secret")
+    s = _read_secret_file(default_file)
+    if s:
+        return s
+    return _dotenv_key(
+        Path("/var/lib/quazar/svyaznoy/telegram.env"), "TELEGRAM_WEBHOOK_SECRET"
+    )
+
+
+def chat_hook_secret() -> str:
+    env = (os.environ.get("QUAZAR_CHAT_HOOK_SECRET") or "").strip()
+    if env:
+        return env
+    f = (os.environ.get("QUAZAR_CHAT_HOOK_SECRET_FILE") or "").strip()
+    if f:
+        s = _read_secret_file(f)
+        if s:
+            return s
+    return _read_secret_file("/var/lib/quazar/secrets/quazar-chat-hook-secret")
+
+
+def youtube_hub_secret() -> str:
+    env = (os.environ.get("QUAZAR_YOUTUBE_HUB_SECRET") or "").strip()
+    if env:
+        return env
+    f = (os.environ.get("QUAZAR_YOUTUBE_HUB_SECRET_FILE") or "").strip()
+    if f:
+        s = _read_secret_file(f)
+        if s:
+            return s
+    return _read_secret_file("/var/lib/quazar/secrets/youtube-hub-secret")
+
+
+def _secrets_match(expected: str, presented: str) -> bool:
+    if not expected or presented is None:
+        return False
+    exp = expected.encode("utf-8")
+    got = presented.encode("utf-8")
+    if len(exp) != len(got):
+        return hmac.compare_digest(exp, exp) and False
+    return hmac.compare_digest(exp, got)
+
+
+def parse_youtube_atom_video_ids(xml_text: str) -> list[str]:
+    """Extract yt:videoId values from a PubSubHubbub Atom payload."""
+    found: list[str] = []
+    raw = xml_text or ""
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        root = None
+    if root is not None:
+        ns = {
+            "yt": "http://www.youtube.com/xml/schemas/2015",
+            "atom": "http://www.w3.org/2005/Atom",
+        }
+        for el in root.findall(".//yt:videoId", ns):
+            vid = (el.text or "").strip()
+            if vid:
+                found.append(vid)
+        if not found:
+            for el in root.iter():
+                tag = el.tag.split("}", 1)[-1]
+                if tag == "videoId":
+                    vid = (el.text or "").strip()
+                    if vid:
+                        found.append(vid)
+                elif tag == "id":
+                    text = (el.text or "").strip()
+                    if text.startswith("yt:video:"):
+                        found.append(text.split(":", 2)[-1])
+    if not found:
+        for m in re.finditer(
+            r"<yt:videoId>\s*([A-Za-z0-9_-]{6,})\s*</yt:videoId>", raw
+        ):
+            found.append(m.group(1))
+        if not found:
+            for m in re.finditer(
+                r"<id>\s*yt:video:([A-Za-z0-9_-]{6,})\s*</id>", raw
+            ):
+                found.append(m.group(1))
+    return list(dict.fromkeys(found))
+
+
+def _peer_ip(handler: BaseHTTPRequestHandler) -> str:
+    host = handler.client_address[0] if handler.client_address else ""
+    return str(host or "")
+
+
+def _peer_is_internal(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private)
+
+
+def _verify_hub_signature(body: bytes, header: str, secret: str) -> bool:
+    if not secret:
+        return True
+    if not header:
+        return False
+    kind, _, hexdigest = header.partition("=")
+    kind = kind.strip().lower()
+    hexdigest = hexdigest.strip()
+    if not hexdigest:
+        return False
+    algo = hashlib.sha1 if kind in ("sha1", "") else hashlib.sha256 if kind == "sha256" else None
+    if algo is None:
+        return False
+    digest = hmac.new(secret.encode("utf-8"), body, algo).hexdigest()
+    return hmac.compare_digest(digest, hexdigest)
+
+
+def youtube_atom_topic(channel_id: str) -> str:
+    return f"https://www.youtube.com/xml/feeds/videos.xml?channel_id={channel_id}"
+
+
+def subscribe_youtube_hubbub() -> None:
+    """Subscribe PubSubHubbub for republic upload feeds (push of new videos, not comments)."""
+    secret = youtube_hub_secret()
+    for cid in YOUTUBE_HUBBUB_CHANNELS:
+        topic = youtube_atom_topic(cid)
+        body = {
+            "hub.callback": YOUTUBE_HUBBUB_CALLBACK,
+            "hub.topic": topic,
+            "hub.mode": "subscribe",
+            "hub.verify": "async",
+            "hub.lease_seconds": "432000",
+        }
+        if secret:
+            body["hub.secret"] = secret
+        data = urllib.parse.urlencode(body).encode("utf-8")
+        req = urllib.request.Request(
+            YOUTUBE_HUB,
+            data=data,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                status = getattr(resp, "status", 200)
+            log(f"YOUTUBE_HUBBUB_SUBSCRIBE channel={cid} status={status}")
+        except urllib.error.HTTPError as e:
+            log(f"YOUTUBE_HUBBUB_SUBSCRIBE_FAIL channel={cid} status={e.code}")
+        except Exception as e:
+            log(f"YOUTUBE_HUBBUB_SUBSCRIBE_FAIL channel={cid} {e}")
+
+
+class HookHandler(BaseHTTPRequestHandler):
+    """Loopback hook server. Do not compare Origin to Host (breaks behind nginx).
+    Telegram webhooks have no Sec-Fetch-Site — allow.
+    """
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        log(f"HOOK_HTTP {self.address_string()} {fmt % args}")
+
+    def _send(self, code: int, body: bytes, content_type: str = "text/plain; charset=utf-8") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self, limit: int = 1_000_000) -> bytes:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0 or n > limit:
+            return b""
+        return self.rfile.read(n) if n else b""
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/hooks/youtube":
+            self._send(404, b"not found\n")
+            return
+        qs = urllib.parse.parse_qs(parsed.query)
+        mode = (qs.get("hub.mode") or qs.get("hub_mode") or [""])[0]
+        challenge = (qs.get("hub.challenge") or qs.get("hub_challenge") or [""])[0]
+        topic = (qs.get("hub.topic") or qs.get("hub_topic") or [""])[0]
+        if mode in ("subscribe", "unsubscribe") and challenge:
+            log(f"YOUTUBE_HUBBUB_VERIFY mode={mode} topic={topic[:80]}")
+            self._send(200, challenge.encode("utf-8"))
+            return
+        self._send(400, b"missing hub.challenge\n")
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        body = self._read_body()
+        if path == "/hooks/telegram":
+            presented = self.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
+            if not _secrets_match(telegram_webhook_secret(), presented):
+                self._send(403, b"forbidden\n")
+                return
+            raw = body.decode("utf-8", errors="replace")
+            with _LOOP_LOCK:
+                _TG_QUEUE.append(raw)
+            _WAKE.set()
+            log("HOOK_TELEGRAM queued")
+            self._send(200, b'{"ok":true}', "application/json")
+            return
+        if path == "/hooks/youtube":
+            secret = youtube_hub_secret()
+            sig = self.headers.get("X-Hub-Signature") or self.headers.get("X-Hub-Signature-256") or ""
+            if secret and not _verify_hub_signature(body, sig, secret):
+                self._send(403, b"bad signature\n")
+                return
+            xml = body.decode("utf-8", errors="replace")
+            vids = parse_youtube_atom_video_ids(xml)
+            with _LOOP_LOCK:
+                for vid in vids:
+                    _YT_QUEUE.append(vid)
+                    log(f"YOUTUBE_HUBBUB videoId={vid}")
+            _WAKE.set()
+            self._send(204, b"")
+            return
+        if path == "/hooks/chat":
+            ip = _peer_ip(self)
+            if not _peer_is_internal(ip):
+                self._send(403, b"loopback only\n")
+                return
+            presented = (
+                self.headers.get("X-Quazar-Chat-Hook-Secret")
+                or self.headers.get("X-Quazar-Hook-Secret")
+                or ""
+            )
+            if not _secrets_match(chat_hook_secret(), presented):
+                self._send(403, b"forbidden\n")
+                return
+            mid = ""
+            try:
+                payload = json.loads(body.decode("utf-8", errors="replace") or "{}")
+                if isinstance(payload, dict):
+                    mid = str(payload.get("id") or payload.get("message_id") or "")
+            except json.JSONDecodeError:
+                mid = ""
+            _CHAT_WAKE.set()
+            _WAKE.set()
+            log(f"HOOK_CHAT id={mid[:12] if mid else '-'}")
+            self._send(200, b'{"ok":true}', "application/json")
+            return
+        self._send(404, b"not found\n")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._send(200, b"")
+
+
+def _split_bind(spec: str) -> tuple[str, int]:
+    spec = (spec or "").strip()
+    if spec.startswith("["):
+        host, _, port = spec[1:].partition("]:")
+        return host, int(port or "8749")
+    host, _, port = spec.rpartition(":")
+    return host or "127.0.0.1", int(port or "8749")
+
+
+def _detect_docker_gateway() -> str:
+    extra = (os.environ.get("QUAZAR_HOOK_EXTRA_BIND") or "").strip()
+    if extra:
+        return extra
+    candidates = ("172.19.0.1", "172.18.0.1", "172.17.0.1")
+    try:
+        import socket as _socket
+
+        for ip in candidates:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            try:
+                s.bind((ip, 0))
+                s.close()
+                return f"{ip}:8749"
+            except OSError:
+                s.close()
+    except Exception:
+        pass
+    return ""
+
+
+def start_hook_servers() -> list[ThreadingHTTPServer]:
+    binds = [HOOK_BIND]
+    extra = _detect_docker_gateway()
+    if extra and extra not in binds:
+        binds.append(extra)
+    servers: list[ThreadingHTTPServer] = []
+    for spec in binds:
+        host, port = _split_bind(spec)
+        try:
+            httpd = ThreadingHTTPServer((host, port), HookHandler)
+            t = threading.Thread(target=httpd.serve_forever, name=f"hooks-{host}-{port}", daemon=True)
+            t.start()
+            servers.append(httpd)
+            log(f"HOOK_LISTEN {host}:{port}")
+        except OSError as e:
+            log(f"HOOK_BIND_FAIL {host}:{port} {e}")
+    return servers
+
+
+def drain_hook_queues(st: dict, chat_key: str, or_key: str, models: list[str]) -> None:
+    with _LOOP_LOCK:
+        tg_items = list(_TG_QUEUE)
+        _TG_QUEUE.clear()
+        yt_items = list(_YT_QUEUE)
+        _YT_QUEUE.clear()
+        chat_wake = _CHAT_WAKE.is_set()
+        _CHAT_WAKE.clear()
+    for raw in tg_items:
+        result = youtube_agent_cmd(
+            ["--cmd", "telegram-handle-update"],
+            timeout=40,
+            stdin_text=raw,
+        )
+        data = result.get("data") if isinstance(result.get("data"), dict) else result
+        updates = data.get("updates") if isinstance(data, dict) else None
+        if not isinstance(updates, list):
+            updates = result.get("updates") if isinstance(result.get("updates"), list) else []
+        if not result.get("ok"):
+            log(f"HOOK_TELEGRAM_PARSE_FAIL {result.get('error')}")
+            continue
+        handle_telegram_items(
+            st, updates or [], or_key, models, chat_key, from_webhook=True
+        )
+    for vid in yt_items:
+        try:
+            process_youtube_events(st, or_key, models, video_id=vid, force=True)
+        except Exception as e:
+            log(f"YOUTUBE_HUBBUB_PENDING_FAIL {vid} {e}")
+    if chat_wake:
+        try:
+            process_once(st, chat_key, or_key, models)
+        except Exception as e:
+            log(f"HOOK_CHAT_ERR {e}")
+
+
 def main() -> None:
     log("START quazar-chat-direct (Aiya + cursor delegate)")
     log(f"IDLE_KEEPALIVE_SEC {IDLE_KEEPALIVE_SEC}")
@@ -3051,22 +3476,40 @@ def main() -> None:
     st["answered_ids"] = list(answered)
     save_state(st)
     log(f"SEEDED answered={len(answered)}")
+    tg_mode = "webhook" if _telegram_webhook_on() else "poll"
     log(
-        "WATCH youtube_sec="
-        + os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "60")
+        "WATCH youtube_comments_sec="
+        + os.environ.get("QUAZAR_YOUTUBE_POLL_SEC", "45")
         + " mail_sec="
         + os.environ.get("QUAZAR_MAIL_POLL_SEC", "45")
-        + " telegram_sec="
-        + os.environ.get("QUAZAR_TELEGRAM_POLL_SEC", "45")
+        + f" telegram={tg_mode}"
+        + " chat_fallback_sec="
+        + str(int(CHAT_FALLBACK_SEC))
         + " channels_sec="
         + os.environ.get("QUAZAR_CHANNELS_CHECK_SEC", "1800")
         + " via=algonism-svyaznoy"
     )
+    start_hook_servers()
+    try:
+        subscribe_youtube_hubbub()
+    except Exception as e:
+        log(f"YOUTUBE_HUBBUB_SUBSCRIBE_FAIL {e}")
+    last_chat = 0.0
+    last_hubbub = time.time()
     while True:
+        _WAKE.wait(timeout=POLL_SEC)
+        _WAKE.clear()
         try:
-            process_once(st, chat_key, or_key, models)
+            drain_hook_queues(st, chat_key, or_key, models)
         except Exception as e:
-            log(f"LOOP_ERR {e}")
+            log(f"HOOK_DRAIN_ERR {e}")
+        now_ts = time.time()
+        if now_ts - last_chat >= CHAT_FALLBACK_SEC:
+            last_chat = now_ts
+            try:
+                process_once(st, chat_key, or_key, models)
+            except Exception as e:
+                log(f"LOOP_ERR {e}")
         try:
             process_youtube_events(st, or_key, models)
         except Exception as e:
@@ -3083,7 +3526,12 @@ def main() -> None:
             process_channels_access(st)
         except Exception as e:
             log(f"CHANNELS_LOOP_ERR {e}")
-        time.sleep(POLL_SEC)
+        if now_ts - last_hubbub >= 12 * 3600:
+            last_hubbub = now_ts
+            try:
+                subscribe_youtube_hubbub()
+            except Exception as e:
+                log(f"YOUTUBE_HUBBUB_RENEW_FAIL {e}")
 
 
 if __name__ == "__main__":

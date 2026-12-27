@@ -679,6 +679,7 @@ pub async fn cross_channel_handler(
     };
 
     notify_chat_message(&state, &row, Some(cross_meta)).await;
+    crate::chat::maybe_wake_secretary_chat(&row);
 
     let response_body = CrossChannelResponse {
         id: row.id.clone(),

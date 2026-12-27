@@ -45,7 +45,7 @@ YouTube — **одна из подсистем** связного, не его �
   email-quazardr.env               # IMAP quazardr (НЕ в git)
   google_token-quazardr.json       # OAuth второго ящика (НЕ в git)
   telegram.env.example             # шаблон бота канала (в git)
-  telegram.env                     # TELEGRAM_BOT_TOKEN (НЕ в git; chmod 600)
+  telegram.env                     # TELEGRAM_BOT_TOKEN + TELEGRAM_WEBHOOK_SECRET (НЕ в git; chmod 600)
 ```
 
 ### YouTube (credentials связного)
@@ -110,8 +110,8 @@ Legacy (не смотреть): QuazarVS `UCiKVQ7nwemLBAuEtOlr8rmw`.
 ### Цепочка событий (реактивная)
 
 ```
-YouTube API (uploads целевого канала)
-    ↓  poll ~60s
+YouTube API (комментарии целевого канала — пуша нет)
+    ↓  poll ~45s  (+ сразу --cmd pending --parent VIDEO при hubbub нового ролика)
 algonism-svyaznoy --cmd pending   → inbox + список событий
     ↓
 Секретарь (compose reply)         ← только текст; без Google API
@@ -228,8 +228,9 @@ algonism-svyaznoy --cmd mail-inbox --limit 5
 
 ```bash
 algonism-svyaznoy --cmd telegram-status
-algonism-svyaznoy --cmd telegram-updates --limit 12
+algonism-svyaznoy --cmd telegram-webhook-info
 # ответ в тред: algonism-svyaznoy --cmd telegram-send --channel -100… --text "…" --parent <message_id>
+# webhook JSON: algonism-svyaznoy --cmd telegram-handle-update  (stdin = тело апдейта)
 algonism-svyaznoy --cmd telegram-profile-update
 # описания канала/чата, бот setMyDescription, пин «о канале», один пост связи;
 # не затирает текст, не дублирует YouTube, title не меняет, bio @Aiya_Quazar
@@ -237,7 +238,13 @@ algonism-svyaznoy --cmd telegram-profile-update
 algonism-svyaznoy --cmd channels-status
 ```
 
-Цикл Секретаря (`quazar-chat-direct`) поллит `telegram-updates` каждые `QUAZAR_TELEGRAM_POLL_SEC` (45 с). При `QUAZAR_TELEGRAM_AUTO_REPLY=1` (по умолчанию) отвечает в канал через связного и кратко зеркалит в чат узла. Анонимный `channel_post` без `fromId` — только в чат сайта, без ответа в Telegram. Без `telegram.env` наблюдение тихо пропускается. Не рестартовать Секретаря, пока файла с токеном нет.
+Секретарь слушает **пуш**: Telegram Bot API webhook `POST https://quazar.website/hooks/telegram` (секрет `X-Telegram-Bot-Api-Secret-Token` / `TELEGRAM_WEBHOOK_SECRET` в `telegram.env`, chmod 600) и внутренний чат `POST http://127.0.0.1:8749/hooks/chat` (только loopback/docker-gateway + общий секрет). Новые ролики YouTube — PubSubHubbub на Atom-ленты Quazar_Aya `UCPVLdujPGo8lADsUzuukOhA` и QDR `UCTpUCMrMzeSMw50tGyEENlw` (`POST https://quazar.website/hooks/youtube`). Это пуш о загрузке видео, не о комментариях.
+
+Когда webhook Telegram активен, `getUpdates` / `--cmd telegram-updates` **не** вызываются (иначе 409). Разбор апдейта — `--cmd telegram-handle-update` (JSON тела, токен остаётся у связного). `setWebhook` url=`https://quazar.website/hooks/telegram`, `allowed_updates`: message, edited_message, channel_post, callback_query, `drop_pending_updates=false`.
+
+При `QUAZAR_TELEGRAM_AUTO_REPLY=1` (по умолчанию) отвечает в канал через связного и кратко зеркалит в чат узла. Анонимный `channel_post` без `fromId` — только в чат сайта, без ответа в Telegram. Без `telegram.env` наблюдение тихо пропускается. Не рестартовать Секретаря, пока файла с токеном нет.
+
+**Остаётся опрос:** комментарии YouTube (`--cmd pending` каждые ~45 с — у Data API нет пуша комментариев) и почта (`mail-inbox` каждые ~45 с). Gmail `users.watch`+Pub/Sub на узле нет готового GCP — облако не городить. Чат: основной путь — пуш от узла после INSERT входящего сообщения гражданина; редкий fallback poll ~60 с на случай потерянного notify. Не будить на собственные `send_chat` Айи.
 
 eSIM на телефоне — только идентификация и вход в интернет-каналы (аккаунт Telegram, бот, канал). Не SMS-шлюз, не звонки, не радио-хаб. См. `docs/aya-radio.md`.
 
@@ -249,7 +256,7 @@ eSIM на телефоне — только идентификация и вхо
 
 Узел (`quazar-node`) автономно наблюдает ресурсы граждан через цикл `background_resource_watch` (`src/resources.rs`):
 - каждые `QUAZAR_RESOURCE_WATCH_SECS` (по умолчанию 300) перечисляет **доступные** ресурсы (`quazar_resources.status='active'` + **действующий паспорт** предоставившего гражданина);
-- диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending` (все выданные каналы), `email → --cmd mail-inbox`, `telegram → --cmd telegram-updates`;
+- диспетчеризует read-only наблюдение связному (`QUAZAR_SVYAZNOY_AGENT` / `QUAZAR_YOUTUBE_AGENT`, по умолчанию `algonism-svyaznoy`): `youtube → --cmd pending` (все выданные каналы), `email → --cmd mail-inbox`, `telegram → --cmd telegram-status` при активном webhook (не `telegram-updates` / getUpdates);
 - даже без строк в `quazar_resources` Айя смотрит каналы республики: YouTube (Quazar_Aya + QuazarDigitalRepublic), **все выданные ящики** (`algonizmail`, `quazardr`, …), Telegram из `svyaznoy/telegram.env`;
 - фиксирует `last_watch_at` / `watch_status` (`watched` / `watch_error` / `no_agent` / `no_watch`).
 
@@ -268,4 +275,6 @@ eSIM на телефоне — только идентификация и вхо
 
 `resources::available_youtube_resources` перечисляет каналы граждан (тип `youtube`, active + действующий паспорт). Связной `pending` / `usefulness` обходит **все** каналы, которые токен Айи видит: `YOUTUBE_CHANNEL_ID`, `YOUTUBE_CHANNEL_IDS`, `mine=true`, плюс Digital Republic `UCTpUCMrMzeSMw50tGyEENlw` если доступен. Legacy QuazarVS не смотрим.
 
-Telegram: `algonism-svyaznoy --cmd telegram-status|telegram-updates|telegram-send`. Секретарь (`quazar-chat-direct`) поллит YouTube, почту и Telegram в одном цикле.
+Telegram: `algonism-svyaznoy --cmd telegram-status|telegram-handle-update|telegram-set-webhook|telegram-webhook-info|telegram-send`. Секретарь (`quazar-chat-direct`) слушает пуш Telegram+чат(+hubbub роликов) на `127.0.0.1:8749`; комментарии YouTube и почта — poll в том же цикле.
+
+HTTP секретаря: `QUAZAR_HOOK_BIND=127.0.0.1:8749` (+ docker-gateway для узла в контейнере). Nginx публикует только `/hooks/telegram` и `/hooks/youtube`. `/hooks/chat` снаружи нет.
