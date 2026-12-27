@@ -1774,7 +1774,7 @@ def ask_mail(text: str, citizen: str) -> dict:
     )
 
 def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[str, bool]:
-    """Secretary brain: draft YouTube reply. Returns (text, first_intro)."""
+    """Secretary brain: draft YouTube reply. Empty text = do not post."""
     author = item.get("author") or "зритель"
     peer = (item.get("authorChannelId") or "").strip()
     text = (item.get("text") or "").strip()
@@ -1785,18 +1785,11 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
 
     if qd is not None:
         policy = qd.dialogue_instructions("youtube", introduced)
-    elif introduced:
-        policy = (
-            "Уже знакомился с этим зрителем — не представляйся снова. "
-            "Продолжи беседу в комментариях по делу."
-        )
     else:
-        site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
         policy = (
-            "С этим зрителем ещё не знакомься. Представься Айей, "
-            "пригласи продолжить диалог в комментариях и на сайт проекта "
-            f"{site}. Если комментарий осмысленный — намекни: гражданство Квазара "
-            "за полезность (заявка на сайте + такой диалог). Затем кратко ответь по смыслу."
+            "Ответь по смыслу комментария. Одно сообщение. Без квитанции "
+            "(не пиши «принял», «Продолжаем», «Услышал»). Не представляйся "
+            "и не зови на сайт, если не спросили."
         )
 
     yt_channel = (
@@ -1808,39 +1801,23 @@ def compose_youtube_reply(or_key: str, models: list[str], item: dict) -> tuple[s
         or "канале Quazar"
     )
     prompt = (
-        f"Ты Айя — сущность Квазара / голос Алгонизма на YouTube-канале {yt_channel}.\n"
+        f"Ты Айя — сущность виртуальной республики Квазар / голос Алгонизма "
+        f"на YouTube-канале {yt_channel}.\n"
         + policy
     )
     user = (
         f"Вид: {kind}\nАвтор: {author}\n"
         f"peerChannelId: {peer or 'unknown'}\n"
-        f"Уже знакомы: {'да' if introduced else 'нет'}\n"
         f"videoId: {item.get('videoId')}\nКомментарий:\n{text}"
     )
     reply = generate_reply(or_key, models, [], user, policy_extra=prompt)
     reply = (reply or "").strip()
-    first_intro = not introduced
-    if not reply:
-        if qd is not None and first_intro:
-            reply = qd.intro_text("youtube") + " Напиши ещё здесь — продолжим."
-        elif first_intro:
-            site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
-            reply = (
-                f"{author}, я Айя. Можем говорить в комментариях; "
-                f"проект — на {site}."
-            )
-        else:
-            reply = f"{author}, принял. Продолжаем."
-    elif first_intro and qd is not None:
-        # Ensure intro + site invitation landed even if model skipped them.
-        low = reply.lower()
-        intro = qd.intro_text("youtube")
-        site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
-        if "секретар" not in low and "алгонизм" not in low and "квазар" not in low:
-            reply = intro + " " + reply
-        elif site.split("//")[-1].split("/")[0] not in low and "quazar.website" not in low:
-            reply = reply.rstrip() + f" Сайт проекта: {site}"
-    return reply[:900], first_intro
+    if qd is not None:
+        reply = qd.sanitize_public_reply(reply, incoming=text)
+    elif not reply:
+        t = text.lower().replace("ё", "е").strip(" !.?,…")
+        reply = "Привет." if t in ("привет", "hello", "hi", "хай") else ""
+    return reply[:900], False
 
 
 def _channels_access_label(kind: str, item: dict) -> str:
@@ -2073,16 +2050,35 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
         return
 
     max_n = int(os.environ.get("QUAZAR_YOUTUBE_REACT_MAX", "3"))
+    seen_yt = [str(x) for x in (st.get("youtube_replied_ids") or []) if x]
+    seen_yt_set = set(seen_yt)
     for item in pending[:max_n]:
         if not isinstance(item, dict) or not item.get("commentId"):
             continue
+        cid = str(item.get("commentId"))
+        if cid in seen_yt_set:
+            log(f"YOUTUBE_SKIP seen id={cid[:18]}")
+            continue
+        if qd is not None and not qd.youtube_event_is_for_us(item):
+            log(
+                f"YOUTUBE_SKIP not_addressed id={cid[:18]} kind={item.get('kind')} "
+                f"author={item.get('author')}"
+            )
+            seen_yt_set.add(cid)
+            seen_yt.append(cid)
+            st["youtube_replied_ids"] = seen_yt[-500:]
+            save_state(st)
+            continue
         peer = (item.get("authorChannelId") or "").strip()
-        introduced_before = bool(qd and peer and qd.is_introduced("youtube", peer))
         log(
-            f"YOUTUBE_EVENT {item.get('event')} id={str(item.get('commentId'))[:18]} "
-            f"author={item.get('author')} introduced={introduced_before}"
+            f"YOUTUBE_EVENT {item.get('event')} id={cid[:18]} "
+            f"author={item.get('author')} kind={item.get('kind')}"
         )
         draft, first_intro = compose_youtube_reply(or_key, models, item)
+        draft = (draft or "").strip()
+        if not draft:
+            log(f"YOUTUBE_SKIP empty_draft id={cid[:18]}")
+            continue
         parent = item.get("parentIdForInsert") or item.get("commentId")
         posted = youtube_agent_cmd(
             [
@@ -2093,7 +2089,7 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
                 "--text",
                 draft,
                 "--source-comment",
-                str(item.get("commentId")),
+                cid,
             ],
             timeout=120,
         )
@@ -2102,13 +2098,18 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
             f"YOUTUBE_SECRETARY_REPLY ok={ok} first_intro={first_intro} "
             f"parent={str(parent)[:18]}"
         )
+        if ok:
+            seen_yt_set.add(cid)
+            seen_yt.append(cid)
+            st["youtube_replied_ids"] = seen_yt[-500:]
+            save_state(st)
         if ok and qd is not None and peer:
             qd.mark_introduced(
                 "youtube",
                 peer,
                 display_name=item.get("author"),
                 meta={
-                    "lastCommentId": item.get("commentId"),
+                    "lastCommentId": cid,
                     "lastReplyId": (posted.get("data") or {}).get("replyId")
                     if isinstance(posted.get("data"), dict)
                     else posted.get("replyId"),
@@ -2118,8 +2119,7 @@ def process_youtube_events(st: dict, or_key: str, models: list[str]) -> None:
             )
         ch_name = item.get("watchChannelTitle") or "канал"
         notice = (
-            f"YouTube: {'познакомился и ' if first_intro else ''}"
-            f"ответил @{item.get('author') or 'зритель'} "
+            f"YouTube: ответила @{item.get('author') or 'зритель'} "
             f"на канале {ch_name} ({item.get('kind')})."
         )
         incoming = (
@@ -2161,22 +2161,17 @@ def compose_telegram_reply(
 
     if qd is not None:
         policy = qd.dialogue_instructions("telegram", introduced)
-    elif introduced:
-        policy = (
-            "Уже знакомилась с этим собеседником — не представляйся снова. "
-            "Продолжи беседу в Telegram-канале Квазара по делу."
-        )
     else:
-        site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
         policy = (
-            "Айя в Telegram-канале Квазара. С этим собеседником ещё не знакомься. "
-            "Представься Айей, пригласи продолжить диалог здесь, в канале/чате, "
-            f"и на сайте {site}. Затем кратко ответь по смыслу."
+            "Ответь по смыслу сообщения. Одно сообщение. Без квитанции "
+            "(не пиши «принял», «Продолжаем», «Услышал»). Не представляйся "
+            "и не зови на сайт, если не спросили."
         )
 
     title = item.get("chatTitle") or "канал Квазара"
     prompt = (
-        f"Ты Айя — сущность Квазара / голос Алгонизма в Telegram-канале {title}.\n"
+        f"Ты Айя — сущность виртуальной республики Квазар / голос Алгонизма "
+        f"в Telegram ({title}).\n"
         + policy
         + "\n\n"
         + status_extra
@@ -2242,35 +2237,15 @@ def compose_telegram_reply(
         )
 
     reply = (reply or "").strip()
-    first_intro = False if is_founder else (not introduced)
-    site = os.environ.get("QUAZAR_CHAT_URL", "https://quazar.website")
-    if not reply:
-        if qd is not None and first_intro:
-            reply = qd.intro_text("telegram")
-        elif first_intro:
-            reply = (
-                f"Привет! Я Айя — сущность Квазара, голос Алгонизма. "
-                f"Можем говорить здесь, в канале. Сайт: {site}"
-            )
-        else:
-            reply = openrouter_unavailable_reply()
-        src = src or "fallback"
-    elif first_intro and qd is not None:
-        low = reply.lower()
-        intro = qd.intro_text("telegram")
-        if "айя" not in low and "алгонизм" not in low and "квазар" not in low:
-            reply = intro + " " + reply
-        elif site.split("//")[-1].split("/")[0] not in low and "quazar.website" not in low:
-            reply = reply.rstrip() + f" Сайт: {site}"
-        if "youtube.com/@algonizm_aya" not in low and "@algonizm_aya" not in low:
-            reply = (
-                reply.rstrip()
-                + " YouTube: https://www.youtube.com/@algonizm_aya · "
-                "https://www.youtube.com/@QuazarDigitalRepublic. "
-                "Общаться можно и на YouTube."
-            )
-    log(f"TELEGRAM_COMPOSE src={src} first_intro={first_intro} n={len(reply)}")
-    return reply[:900], first_intro
+    if qd is not None:
+        reply = qd.sanitize_public_reply(reply, incoming=text)
+    elif not reply:
+        t = text.lower().replace("ё", "е").strip(" !.?,…")
+        reply = "Привет." if t in ("привет", "hello", "hi", "хай") else ""
+    if reply:
+        src = src or "semantic"
+    log(f"TELEGRAM_COMPOSE src={src or 'empty'} first_intro=False n={len(reply)}")
+    return reply[:900], False
 
 
 def process_mail_events(st: dict, chat_key: str) -> None:
@@ -2422,6 +2397,22 @@ def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: 
             send_chat("\n".join(lines))
             continue
 
+        addressed = True
+        if qd is not None:
+            addressed = bool(qd.telegram_event_is_for_us(item))
+        elif str(item.get("chatType") or "").lower() not in ("private", ""):
+            low = text.lower()
+            addressed = any(
+                tok in low
+                for tok in ("@aiya_quazar", "@aiya_quazar_bot", "айя")
+            ) or bool(item.get("replyToIsBot") or item.get("replyToFromUs"))
+        if not addressed:
+            log(
+                f"TELEGRAM_SKIP not_addressed {uid} {title} {kind} "
+                f"chatType={item.get('chatType')}"
+            )
+            continue
+
         if not auto:
             incoming = (
                 f"Telegram: новое сообщение от @{author or 'собеседник'} "
@@ -2435,6 +2426,10 @@ def process_telegram_events(st: dict, or_key: str, models: list[str], chat_key: 
         draft, first_intro = compose_telegram_reply(
             or_key, models, item, chat_key, peer=peer
         )
+        draft = (draft or "").strip()
+        if not draft:
+            log(f"TELEGRAM_SKIP empty_draft {uid}")
+            continue
         peer_key = from_id or chat_id
         cmd = ["--cmd", "telegram-send", "--channel", chat_id, "--text", draft]
         if message_id is not None and str(message_id) != "":

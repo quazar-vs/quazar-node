@@ -57,6 +57,25 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
+def _load_dialogue():
+    # Last insert wins (index 0). Prefer repo over stale hermes/lib copies.
+    for d in (
+        Path("/root/.hermes/lib"),
+        Path("/var/lib/quazar/svyaznoy/youtube/lib"),
+        Path("/var/lib/quazar/youtube/lib"),
+        Path("/opt/quazar/scripts/youtube"),
+    ):
+        if d.is_dir() and str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+    try:
+        import quazar_dialogue as _qd  # type: ignore
+        return _qd
+    except Exception:
+        return None
+
+
+qd = _load_dialogue()
+
 HOME = Path(
     os.environ.get(
         "HERMES_HOME",
@@ -775,12 +794,12 @@ def list_upload_videos(yt, uploads_playlist_id: str) -> tuple[list[str], list[di
 def collect_pending(
     yt, my_id: str, uploads_playlist_id: str, st: dict
 ) -> tuple[list[dict], list[dict]]:
-    """New foreign tops under our videos + foreign replies in those threads.
+    """New foreign tops under our videos + replies that are for Aya.
 
     Replies: full comments.list(parentId=) pagination (not only the ~5 inline
-    replies from commentThreads). We surface replies in threads where we own
-    the top, already joined, or any foreign reply under our videos (secretary
-    decides whether to answer).
+    replies from commentThreads). Own comments are skipped. Foreign threads
+    without an address to Aya are not returned. Top-level on our videos and
+    replies under Aya's own comment are returned.
 
     Videos with commentsDisabled / 403 / non-public are skipped (not a hard fail).
     """
@@ -813,11 +832,15 @@ def collect_pending(
                     sn = top["snippet"]
                     top_id = top["id"]
                     aid = (sn.get("authorChannelId") or {}).get("value")
-                    we_own_top = aid == my_id
+                    we_own_top = aid == my_id or (
+                        qd is not None and qd.is_our_youtube_author(aid, watch_channel_id=my_id)
+                    )
                     total_replies = int(sn_thr.get("totalReplyCount") or 0)
 
                     # foreign top-level comments under our videos
-                    if aid and aid != my_id:
+                    if aid and aid != my_id and not (
+                        qd is not None and qd.is_our_youtube_author(aid, watch_channel_id=my_id)
+                    ):
                         if top_id not in replied and top_id not in seen:
                             ours = already_replied_by_us(yt, top_id, my_id)
                             if ours:
@@ -866,25 +889,33 @@ def collect_pending(
                         raid = (rs.get("authorChannelId") or {}).get("value")
                         if not rid or not raid or raid == my_id:
                             continue
+                        if qd is not None and qd.is_our_youtube_author(raid, watch_channel_id=my_id):
+                            continue
                         if rid in seen or rid in replied:
                             continue
-                        # Prefer threads we own/joined; still emit foreign replies
-                        # under our videos so secretary can answer continuations.
-                        pending.append(
-                            {
-                                "kind": "thread_reply",
-                                "commentId": rid,
-                                "parentIdForInsert": top_id,
-                                "videoId": vid,
-                                "author": rs.get("authorDisplayName"),
-                                "authorChannelId": raid,
-                                "text": rs.get("textOriginal") or rs.get("textDisplay"),
-                                "publishedAt": rs.get("publishedAt"),
-                                "event": "YoutubeCommentReplied",
-                                "weJoined": we_joined,
-                                "weOwnTop": we_own_top,
-                            }
-                        )
+                        rtext = rs.get("textOriginal") or rs.get("textDisplay") or ""
+                        event = {
+                            "kind": "thread_reply",
+                            "commentId": rid,
+                            "parentIdForInsert": top_id,
+                            "videoId": vid,
+                            "author": rs.get("authorDisplayName"),
+                            "authorChannelId": raid,
+                            "text": rtext,
+                            "publishedAt": rs.get("publishedAt"),
+                            "event": "YoutubeCommentReplied",
+                            "weJoined": we_joined,
+                            "weOwnTop": we_own_top,
+                            "watchChannelId": my_id,
+                        }
+                        # Own comments already skipped. Foreign thread without
+                        # address to Aya: do not hand to Secretary.
+                        if qd is not None:
+                            if not qd.youtube_event_is_for_us(event):
+                                continue
+                        elif not we_own_top:
+                            continue
+                        pending.append(event)
                 page = thr.get("nextPageToken")
                 if not page:
                     break
@@ -1358,6 +1389,40 @@ def cmd_reply(parent_id: str, text: str, source_comment_id: str | None = None) -
         }
     except Exception as e:
         return {"ok": False, "cmd": "reply", "error": classify_auth_error(e)}
+
+
+def cmd_comment_delete(comment_id: str) -> dict:
+    """Delete one of our comments (youtube.comments.delete, force-ssl)."""
+    comment_id = (comment_id or "").strip()
+    if not comment_id:
+        return {"ok": False, "cmd": "comment-delete", "error": "comment id required"}
+    try:
+        yt, _ = yt_build()
+        ch = resolve_channel(yt)
+        yt.comments().delete(id=comment_id).execute()
+        st = load_state()
+        replied = dict(st.get("repliedTo") or {})
+        drop_keys = [k for k, meta in replied.items() if (meta or {}).get("replyId") == comment_id]
+        for k in drop_keys:
+            replied.pop(k, None)
+        replied.pop(comment_id, None)
+        st["repliedTo"] = replied
+        save_state(st)
+        return {
+            "ok": True,
+            "cmd": "comment-delete",
+            "commentId": comment_id,
+            "channelId": ch.get("id"),
+            "channel": ch.get("title"),
+            "reply": f"Удалила комментарий `{comment_id}`.",
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "cmd": "comment-delete",
+            "commentId": comment_id,
+            "error": classify_auth_error(e),
+        }
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:
@@ -2133,6 +2198,23 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
             if upd.get("channel_post") or upd.get("edited_channel_post")
             else "message"
         )
+        reply_to = (
+            post.get("reply_to_message")
+            if isinstance(post.get("reply_to_message"), dict)
+            else {}
+        )
+        rt_from = reply_to.get("from") if isinstance(reply_to.get("from"), dict) else {}
+        rt_from_id = rt_from.get("id")
+        rt_username = str(rt_from.get("username") or "")
+        rt_is_bot = bool(rt_from.get("is_bot"))
+        reply_to_us = False
+        if bot_id is not None and rt_from_id is not None:
+            try:
+                reply_to_us = int(rt_from_id) == int(bot_id)
+            except (TypeError, ValueError):
+                reply_to_us = False
+        if rt_username.lower() in {"aiya_quazar", "aiya_quazar_bot"}:
+            reply_to_us = True
         updates.append(
             {
                 "updateId": uid,
@@ -2148,6 +2230,11 @@ def cmd_telegram_updates(limit: int = 20) -> dict:
                 "text": text,
                 "date": post.get("date"),
                 "messageId": post.get("message_id"),
+                "replyToMessageId": reply_to.get("message_id"),
+                "replyToIsBot": rt_is_bot,
+                "replyToUsername": rt_username,
+                "replyToFromId": str(rt_from_id) if rt_from_id is not None else "",
+                "replyToFromUs": reply_to_us,
             }
         )
         if len(updates) >= max(1, min(limit, 50)):
@@ -4822,7 +4909,8 @@ def format_reply(cmd: str, data: dict) -> str:
         return (
             "Алгонизм-связной (algonism-svyaznoy; legacy: quazar-youtube-agent / "
             "algonism-youtube): сначала Google-аккаунт (`google-account`), затем YouTube — "
-            "status, comments, pending (все выданные каналы), usefulness, reply, scopes, "
+            "status, comments, pending (все выданные каналы), usefulness, reply, "
+            "comment-delete, scopes, "
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
             "(все выданные ящики: algonizmail, quazardr, …). "
             "Telegram — telegram-status, telegram-updates, telegram-send, "
@@ -4862,6 +4950,7 @@ def main() -> int:
             "sync-likes",
             "pending",
             "reply",
+            "comment-delete",
             "scopes",
             "help",
             "auto-reply-dry",
@@ -4901,6 +4990,8 @@ def main() -> int:
         data = cmd_pending(bootstrap=args.bootstrap, channel_id=args.channel)
     elif cmd == "reply":
         data = cmd_reply(args.parent, args.reply_text, args.source_comment or None)
+    elif cmd == "comment-delete":
+        data = cmd_comment_delete(args.parent or args.source_comment or text)
     elif cmd == "mail-status":
         data = cmd_mail_status()
     elif cmd == "mail-inbox":
