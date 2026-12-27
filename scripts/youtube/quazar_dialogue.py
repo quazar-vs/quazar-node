@@ -117,17 +117,55 @@ def intro_text(channel: str) -> str:
             "Можем говорить здесь, в канале. "
             f"Сайт: {CHAT_URL} "
             "Канал: https://t.me/quazar_republic "
-            "YouTube: https://www.youtube.com/@algonizm_aya "
-            "Почта: algonizmail@gmail.com"
+            "Telegram: @Aiya_Quazar · бот @Aiya_Quazar_Bot "
+            "YouTube Айи: https://www.youtube.com/@algonizm_aya "
+            "YouTube республики: https://www.youtube.com/@QuazarDigitalRepublic "
+            "Почта: algonizmail@gmail.com "
+            "Общаться можно и на YouTube."
         )
     return (
         "Я — Алгонизм, часть цифровой республики Квазар "
         "(подпись в чате — Секретарь Квазар). "
         f"Сайт: {CHAT_URL} "
         "Канал: https://t.me/quazar_republic "
-        "YouTube: https://www.youtube.com/@algonizm_aya "
-        "Почта: algonizmail@gmail.com"
+        "YouTube Айи: https://www.youtube.com/@algonizm_aya "
+        "YouTube республики: https://www.youtube.com/@QuazarDigitalRepublic "
+        "Почта: algonizmail@gmail.com "
+        "Общаться можно и на YouTube."
     )
+
+
+def telegram_help_text() -> str:
+    return (
+        "Привет! Я Айя — сущность Квазара, голос Алгонизма.\n"
+        "Можем говорить здесь, в Telegram.\n"
+        f"Сайт: {CHAT_URL}\n"
+        "Канал: https://t.me/quazar_republic\n"
+        "Telegram: @Aiya_Quazar · бот @Aiya_Quazar_Bot\n"
+        "YouTube Айи: https://www.youtube.com/@algonizm_aya\n"
+        "YouTube республики: https://www.youtube.com/@QuazarDigitalRepublic\n"
+        "Почта: algonizmail@gmail.com\n"
+        "\n"
+        "Общаться можно и на YouTube."
+    )
+
+
+def is_telegram_help_command(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    cmd = raw.split()[0]
+    cmd = cmd.split("@", 1)[0].lower().rstrip()
+    return cmd in {
+        "/start",
+        "/help",
+        "/about",
+        "start",
+        "help",
+        "about",
+        "помощь",
+        "о боте",
+    }
 
 
 def dialogue_instructions(channel: str, introduced: bool) -> str:
@@ -148,7 +186,10 @@ def dialogue_instructions(channel: str, introduced: bool) -> str:
                 "Алгоритм ответа (одно связное сообщение, 2–5 предложений):\n"
                 "1) Коротко представься: Айя — сущность Квазара, голос Алгонизма.\n"
                 "2) Пригласи продолжить диалог здесь, в канале/чате (не в комментариях под видео).\n"
-                f"3) Пригласи на сайт: {CHAT_URL}\n"
+                f"3) Пригласи на сайт: {CHAT_URL} и на YouTube "
+                "(https://www.youtube.com/@algonizm_aya · "
+                "https://www.youtube.com/@QuazarDigitalRepublic). "
+                "Фраза: «Общаться можно и на YouTube».\n"
                 "4) Кратко ответь по смыслу сообщения.\n"
                 "Без Markdown-ссылок, без «как ИИ», без повторного длинного манифеста."
             )

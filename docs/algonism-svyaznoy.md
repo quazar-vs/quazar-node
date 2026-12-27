@@ -230,6 +230,10 @@ algonism-svyaznoy --cmd mail-inbox --limit 5
 algonism-svyaznoy --cmd telegram-status
 algonism-svyaznoy --cmd telegram-updates --limit 12
 # ответ в тред: algonism-svyaznoy --cmd telegram-send --channel -100… --text "…" --parent <message_id>
+algonism-svyaznoy --cmd telegram-profile-update
+# описания канала/чата, бот setMyDescription, пин «о канале», один пост связи;
+# не затирает текст, не дублирует YouTube, title не меняет, bio @Aiya_Quazar
+# только при user-сессии (Telethon/tdata). Телефон не публикует.
 algonism-svyaznoy --cmd channels-status
 ```
 

@@ -12,7 +12,7 @@ Commands:
   --cmd status|comments|watchlist|sync-likes|pending|reply|scopes|help
   --cmd usefulness|resolve-handle
   --cmd mail-status|mail-inbox
-  --cmd telegram-status|telegram-updates|telegram-send
+  --cmd telegram-status|telegram-updates|telegram-send|telegram-profile-update
   --cmd channels-status
   --cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]
   --cmd channel-update --channel UC… [--text FOOTER]
@@ -100,8 +100,14 @@ LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
 # Channel given to Aiya (QuazarDigitalRepublic). Watched when the token can see it.
 DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
 AYA_COMM_CHANNEL_URL = "https://www.youtube.com/@algonizm_aya"
+REP_COMM_CHANNEL_URL = "https://www.youtube.com/@QuazarDigitalRepublic"
 AYA_COMM_FOOTER_MARK = "Связь с Квазаром (Айя):"
 AYA_COMM_PHRASE = "Общаться можно на YouTube, в Telegram и на сайте."
+TG_YT_PHRASE = "Общаться можно и на YouTube."
+TG_CHAT_DESC_LIMIT = 255
+TG_BOT_DESC_LIMIT = 512
+TG_BOT_SHORT_LIMIT = 120
+TG_MESSAGE_LIMIT = 4096
 # Previous two-line YouTube-only footer — strip on replace, never keep beside the new block.
 AYA_COMM_FOOTER_OLD = (
     "Канал для общения на YouTube: https://www.youtube.com/@algonizm_aya\n"
@@ -2199,7 +2205,691 @@ def cmd_telegram_send(text: str, chat_id: str = "", reply_to: str = "") -> dict:
             "reply": f"Telegram: отправлено в {chat}.",
         }
     except Exception as e:
-        return {"ok": False, "cmd": "telegram-send", "error": str(e)[:300]}
+        return {"ok": False, "cmd": "telegram-send", "error": _tg_redact(str(e))}
+
+
+def _tg_redact(msg: str) -> str:
+    """Never leak the bot token in errors or reports."""
+    text = str(msg or "")
+    try:
+        token = load_telegram_cfg().get("token") or ""
+    except Exception:
+        token = ""
+    if token:
+        text = text.replace(token, "***")
+    return text[:300]
+
+
+def _tg_tail(text: str, n: int = 80) -> str:
+    raw = (text or "").replace("\n", " ").strip()
+    if len(raw) <= n:
+        return raw
+    return "…" + raw[-n:]
+
+
+def _tg_text_has_aya_youtube(text: str) -> bool:
+    t = (text or "").lower()
+    return "youtube.com/@algonizm_aya" in t or "@algonizm_aya" in t
+
+
+def _tg_text_has_republic_youtube(text: str) -> bool:
+    t = (text or "").lower()
+    return (
+        "youtube.com/@quazardigitalrepublic" in t
+        or "@quazardigitalrepublic" in t
+    )
+
+
+def _tg_text_has_yt_phrase(text: str) -> bool:
+    t = (text or "").replace("ё", "е").lower()
+    return (
+        "общаться можно и на youtube" in t
+        or "общаться можно на youtube" in t
+    )
+
+
+def _tg_youtube_block_complete(text: str) -> bool:
+    return _tg_text_has_aya_youtube(text) and _tg_text_has_republic_youtube(text)
+
+
+def _tg_compact_additions(current: str) -> list[str]:
+    """Longest-first snippets to append; first that fits the caller’s limit wins."""
+    has_aya = _tg_text_has_aya_youtube(current)
+    has_rep = _tg_text_has_republic_youtube(current)
+    has_phrase = _tg_text_has_yt_phrase(current)
+    out: list[str] = []
+    if not has_aya and not has_rep:
+        out.extend(
+            [
+                (
+                    f" YouTube: {AYA_COMM_CHANNEL_URL} · {REP_COMM_CHANNEL_URL}. "
+                    f"{TG_YT_PHRASE}"
+                ),
+                f" YouTube: {AYA_COMM_CHANNEL_URL} · {REP_COMM_CHANNEL_URL}",
+                (
+                    " YouTube: youtube.com/@algonizm_aya · "
+                    "youtube.com/@QuazarDigitalRepublic"
+                ),
+                " YouTube: youtube.com/@algonizm_aya",
+            ]
+        )
+    elif not has_rep:
+        out.extend(
+            [
+                f" YouTube республики: {REP_COMM_CHANNEL_URL}. {TG_YT_PHRASE}",
+                f" YouTube республики: {REP_COMM_CHANNEL_URL}",
+                " youtube.com/@QuazarDigitalRepublic",
+            ]
+        )
+    elif not has_aya:
+        out.extend(
+            [
+                f" YouTube Айи: {AYA_COMM_CHANNEL_URL}. {TG_YT_PHRASE}",
+                f" YouTube Айи: {AYA_COMM_CHANNEL_URL}",
+                " youtube.com/@algonizm_aya",
+            ]
+        )
+    if not has_phrase and (has_aya or has_rep):
+        out.append(f" {TG_YT_PHRASE}")
+    return out
+
+
+def _tg_append_limited(current: str, limit: int) -> tuple[str, str]:
+    """Append YouTube contacts without overwriting. Returns (text, action)."""
+    cur = (current or "").rstrip()
+    if _tg_youtube_block_complete(cur) and _tg_text_has_yt_phrase(cur):
+        return cur, "unchanged"
+    if _tg_youtube_block_complete(cur) and not _tg_text_has_yt_phrase(cur):
+        candidate = f"{cur} {TG_YT_PHRASE}".strip()
+        if len(candidate) <= limit:
+            return candidate, "appended"
+        return cur, "unchanged"
+    for add in _tg_compact_additions(cur):
+        new = (cur + add).strip() if cur else add.strip()
+        if len(new) <= limit:
+            return new, "appended"
+    return cur, "no_room"
+
+
+def _tg_append_multiline(current: str, limit: int = TG_MESSAGE_LIMIT) -> tuple[str, str]:
+    cur = (current or "").rstrip()
+    lines: list[str] = []
+    if not _tg_text_has_aya_youtube(cur):
+        lines.append(f"YouTube Айи: {AYA_COMM_CHANNEL_URL}")
+    if not _tg_text_has_republic_youtube(cur):
+        lines.append(f"YouTube республики: {REP_COMM_CHANNEL_URL}")
+    if not _tg_text_has_yt_phrase(cur):
+        lines.append(TG_YT_PHRASE)
+    if not lines:
+        return cur, "unchanged"
+    new = (cur + "\n" + "\n".join(lines)).strip() if cur else "\n".join(lines)
+    if len(new) > limit:
+        return _tg_append_limited(cur, limit)
+    return new, "appended"
+
+
+def _tg_pin_is_about(text: str) -> bool:
+    t = (text or "").lower()
+    if not t.strip():
+        return False
+    keys = (
+        "quazar.website",
+        "t.me/quazar_republic",
+        "виртуальн",
+        "республик",
+        "алгонизм",
+        "о канале",
+        "aiya_quazar",
+    )
+    return sum(1 for k in keys if k in t) >= 2
+
+
+def _tg_contact_post_text() -> str:
+    return (
+        "Связь с Квазаром (Айя):\n"
+        "Сайт: https://quazar.website\n"
+        "Telegram-канал: https://t.me/quazar_republic\n"
+        "Telegram: @Aiya_Quazar · бот @Aiya_Quazar_Bot\n"
+        f"YouTube Айи: {AYA_COMM_CHANNEL_URL}\n"
+        f"YouTube республики: {REP_COMM_CHANNEL_URL}\n"
+        "Почта: algonizmail@gmail.com\n"
+        "\n"
+        f"{TG_YT_PHRASE}"
+    )
+
+
+def _telegram_user_session_path() -> Path | None:
+    """Working user-session only (Telethon/Pyrogram/tdata). Bot token is not a session."""
+    env = (os.environ.get("TELEGRAM_USER_SESSION") or "").strip()
+    named = [
+        Path(env) if env else None,
+        SVYAZNOY_HOME / "user.session",
+        SVYAZNOY_HOME / "aiya.session",
+        SVYAZNOY_HOME / "telethon.session",
+        SVYAZNOY_HOME / "pyrogram.session",
+        SVYAZNOY_HOME / "tdata",
+        Path("/var/lib/quazar/telegram/tdata"),
+        Path("/root/.telegram/tdata"),
+        Path("/home/ser/.telegram/tdata"),
+    ]
+    for p in named:
+        if p is not None and str(p) and p.exists():
+            return p
+    try:
+        for p in SVYAZNOY_HOME.glob("*.session"):
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+    except Exception:
+        pass
+    return None
+
+
+def _channel_preview_has_contact_block(username: str) -> bool:
+    """True only if a contact *post* (not just the about-pin) is already public."""
+    uname = (username or "").lstrip("@").strip()
+    if not uname:
+        return False
+    url = f"https://t.me/s/{uname}"
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "QuazarSvyaznoy/1.0", "Accept": "text/html"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+        low = html.lower()
+        mark = AYA_COMM_FOOTER_MARK.lower()
+        if mark in low:
+            return True
+        return (
+            "algonizmail@gmail.com" in low
+            and "youtube.com/@algonizm_aya" in low
+            and "связь с квазаром" in low
+        )
+    except Exception:
+        return False
+
+
+def _tg_surface_row(
+    surface: str,
+    api: str,
+    before: str,
+    after: str,
+    status: str,
+    error: str | None = None,
+    extra: dict | None = None,
+) -> dict:
+    row = {
+        "surface": surface,
+        "api": api,
+        "beforeTail": _tg_tail(before),
+        "afterTail": _tg_tail(after),
+        "status": status,
+        "error": error,
+    }
+    if extra:
+        row.update(extra)
+    return row
+
+
+def _tg_member_can_change_info(member: dict) -> bool | None:
+    if "can_change_info" not in member:
+        return None
+    return bool(member.get("can_change_info"))
+
+
+def _update_one_chat_description(
+    chat_id: str, title: str, username: str, kind: str, bot_id: int | None
+) -> list[dict]:
+    rows: list[dict] = []
+    label = title or username or chat_id
+    looked = chat_id
+    try:
+        chat = telegram_api("getChat", {"chat_id": chat_id}).get("result") or {}
+        looked = str(chat.get("id") or chat_id)
+        before = str(chat.get("description") or "")
+        pin = chat.get("pinned_message") if isinstance(chat.get("pinned_message"), dict) else {}
+    except Exception as e:
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} description",
+                "getChat",
+                "",
+                "",
+                "no_access",
+                _tg_redact(str(e)),
+                {"id": chat_id},
+            )
+        )
+        return rows
+
+    can_change = None
+    can_edit = None
+    member_status = None
+    if bot_id is not None:
+        try:
+            member = (
+                telegram_api(
+                    "getChatMember",
+                    {"chat_id": looked, "user_id": str(bot_id)},
+                ).get("result")
+                or {}
+            )
+            member_status = member.get("status")
+            can_change = _tg_member_can_change_info(member)
+            if "can_edit_messages" in member:
+                can_edit = bool(member.get("can_edit_messages"))
+            elif member_status in ("administrator", "creator"):
+                can_edit = True
+        except Exception as e:
+            rows.append(
+                _tg_surface_row(
+                    f"{kind} {label} member",
+                    "getChatMember",
+                    "",
+                    "",
+                    "no_access",
+                    _tg_redact(str(e)),
+                    {"id": looked},
+                )
+            )
+
+    after, action = _tg_append_limited(before, TG_CHAT_DESC_LIMIT)
+    desc_status = "unchanged"
+    desc_err = None
+    if can_change is False:
+        desc_status = "no_access"
+        desc_err = "нет доступа: can_change_info=false"
+        after = before
+    elif action == "no_room":
+        desc_status = "no_room"
+        desc_err = f"лимит {TG_CHAT_DESC_LIMIT}: не влез YouTube-хвост"
+        after = before
+    elif action == "unchanged":
+        desc_status = "unchanged"
+        after = before
+    else:
+        try:
+            telegram_api(
+                "setChatDescription",
+                {"chat_id": looked, "description": after},
+            )
+            desc_status = "ok"
+        except Exception as e:
+            desc_status = "no_access"
+            desc_err = _tg_redact(str(e))
+            after = before
+    rows.append(
+        _tg_surface_row(
+            f"{kind} {label} description",
+            "setChatDescription",
+            before,
+            after,
+            desc_status,
+            desc_err,
+            {
+                "id": looked,
+                "username": username or None,
+                "can_change_info": can_change,
+                "member": member_status,
+            },
+        )
+    )
+
+    pin_text = str((pin or {}).get("text") or (pin or {}).get("caption") or "")
+    pin_id = (pin or {}).get("message_id")
+    pin_chat = ((pin or {}).get("chat") or {}).get("id")
+    pin_chat_id = str(pin_chat or looked)
+    if not pin_id:
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} pinned",
+                "editMessageText",
+                "",
+                "",
+                "skipped",
+                "пина нет — новый не ставлю",
+                {"id": looked},
+            )
+        )
+        return rows
+    if not _tg_pin_is_about(pin_text):
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} pinned",
+                "editMessageText",
+                pin_text,
+                pin_text,
+                "skipped",
+                "пин не «о канале» — не трогаю, новый не ставлю",
+                {"id": looked, "messageId": pin_id},
+            )
+        )
+        return rows
+    new_pin, pin_action = _tg_append_multiline(pin_text, TG_MESSAGE_LIMIT)
+    if pin_action == "unchanged":
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} pinned",
+                "editMessageText",
+                pin_text,
+                pin_text,
+                "unchanged",
+                None,
+                {"id": looked, "messageId": pin_id},
+            )
+        )
+        return rows
+    if can_edit is False and kind != "channel":
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} pinned",
+                "editMessageText",
+                pin_text,
+                pin_text,
+                "no_access",
+                "нет доступа: can_edit_messages=false",
+                {"id": looked, "messageId": pin_id},
+            )
+        )
+        return rows
+    try:
+        telegram_api(
+            "editMessageText",
+            {
+                "chat_id": pin_chat_id,
+                "message_id": str(pin_id),
+                "text": new_pin,
+                "disable_web_page_preview": "true",
+            },
+        )
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} pinned",
+                "editMessageText",
+                pin_text,
+                new_pin,
+                "ok",
+                None,
+                {"id": looked, "messageId": pin_id},
+            )
+        )
+    except Exception as e:
+        rows.append(
+            _tg_surface_row(
+                f"{kind} {label} pinned",
+                "editMessageText",
+                pin_text,
+                pin_text,
+                "no_access",
+                _tg_redact(str(e)),
+                {"id": looked, "messageId": pin_id},
+            )
+        )
+    return rows
+
+
+def _update_bot_descriptions() -> list[dict]:
+    rows: list[dict] = []
+    got_desc = True
+    try:
+        before = (
+            telegram_api("getMyDescription", {}).get("result") or {}
+        ).get("description") or ""
+    except Exception as e:
+        rows.append(
+            _tg_surface_row(
+                "bot @Aiya_Quazar_Bot description",
+                "getMyDescription",
+                "",
+                "",
+                "no_access",
+                _tg_redact(str(e)),
+            )
+        )
+        before = ""
+        got_desc = False
+    if got_desc:
+        after, action = _tg_append_limited(str(before), TG_BOT_DESC_LIMIT)
+        status = "unchanged"
+        err = None
+        if action == "no_room":
+            status = "no_room"
+            err = f"лимит {TG_BOT_DESC_LIMIT}"
+            after = before
+        elif action == "appended":
+            try:
+                telegram_api("setMyDescription", {"description": after})
+                status = "ok"
+            except Exception as e:
+                status = "no_access"
+                err = _tg_redact(str(e))
+                after = before
+        rows.append(
+            _tg_surface_row(
+                "bot @Aiya_Quazar_Bot description",
+                "setMyDescription",
+                str(before),
+                str(after),
+                status,
+                err,
+            )
+        )
+    try:
+        short_before = (
+            telegram_api("getMyShortDescription", {}).get("result") or {}
+        ).get("short_description") or ""
+    except Exception as e:
+        rows.append(
+            _tg_surface_row(
+                "bot @Aiya_Quazar_Bot shortDescription",
+                "getMyShortDescription",
+                "",
+                "",
+                "no_access",
+                _tg_redact(str(e)),
+            )
+        )
+        return rows
+    short_after, short_action = _tg_append_limited(str(short_before), TG_BOT_SHORT_LIMIT)
+    short_status = "unchanged"
+    short_err = None
+    if short_action == "no_room":
+        short_after = short_before
+        if _tg_text_has_aya_youtube(str(short_before)):
+            short_status = "unchanged"
+            short_err = f"лимит {TG_BOT_SHORT_LIMIT}: @QuazarDigitalRepublic не влез"
+        else:
+            short_status = "no_room"
+            short_err = f"лимит {TG_BOT_SHORT_LIMIT}"
+    elif short_action == "appended":
+        try:
+            telegram_api(
+                "setMyShortDescription", {"short_description": short_after}
+            )
+            short_status = "ok"
+        except Exception as e:
+            short_status = "no_access"
+            short_err = _tg_redact(str(e))
+            short_after = short_before
+    rows.append(
+        _tg_surface_row(
+            "bot @Aiya_Quazar_Bot shortDescription",
+            "setMyShortDescription",
+            str(short_before),
+            str(short_after),
+            short_status,
+            short_err,
+        )
+    )
+    return rows
+
+
+def _maybe_post_channel_contacts(channel_id: str, username: str) -> dict:
+    st = load_telegram_state()
+    prev_id = st.get("contactFooterMessageId")
+    prev_chat = str(st.get("contactFooterChatId") or "")
+    if prev_id and prev_chat in {channel_id, str(channel_id)}:
+        return _tg_surface_row(
+            f"channel {username or channel_id} contact post",
+            "sendMessage",
+            "",
+            "",
+            "unchanged",
+            "уже публиковали блок связи (state)",
+            {"id": channel_id, "messageId": prev_id},
+        )
+    preview_hit = _channel_preview_has_contact_block(username)
+    if preview_hit:
+        return _tg_surface_row(
+            f"channel {username or channel_id} contact post",
+            "sendMessage",
+            "",
+            "",
+            "unchanged",
+            "в последних постах t.me/s уже есть блок связи",
+            {"id": channel_id},
+        )
+    body = _tg_contact_post_text()
+    try:
+        sent = telegram_api(
+            "sendMessage",
+            {
+                "chat_id": channel_id,
+                "text": body[:3500],
+                "disable_web_page_preview": "true",
+            },
+        )
+        msg = sent.get("result") if isinstance(sent.get("result"), dict) else {}
+        mid = msg.get("message_id")
+        st["contactFooterChatId"] = channel_id
+        st["contactFooterMessageId"] = mid
+        st["contactFooterAt"] = now_iso()
+        save_telegram_state(st)
+        return _tg_surface_row(
+            f"channel {username or channel_id} contact post",
+            "sendMessage",
+            "",
+            body,
+            "ok",
+            None,
+            {"id": channel_id, "messageId": mid},
+        )
+    except Exception as e:
+        return _tg_surface_row(
+            f"channel {username or channel_id} contact post",
+            "sendMessage",
+            "",
+            "",
+            "no_access",
+            _tg_redact(str(e)),
+            {"id": channel_id},
+        )
+
+
+def cmd_telegram_profile_update() -> dict:
+    """Idempotent: append YouTube contacts on writable Telegram surfaces.
+
+    Does not change channel title, bot name, or @Aiya_Quazar bio without a
+    user session. Does not pin a new message. Does not print tokens.
+    """
+    cfg = load_telegram_cfg()
+    if not cfg["token"]:
+        return {
+            "ok": False,
+            "cmd": "telegram-profile-update",
+            "error": "telegram not configured (svyaznoy/telegram.env)",
+            "reply": "Telegram не настроен — описания не трогаю.",
+        }
+    surfaces: list[dict] = []
+    untouched: list[dict] = [
+        {
+            "surface": "channel title",
+            "reason": "канон: title канала не менять",
+        },
+        {
+            "surface": "bot @Aiya_Quazar_Bot name",
+            "reason": "имя бота не меняю без нужды (осталось «Айя»)",
+        },
+    ]
+    sess = _telegram_user_session_path()
+    if sess is None:
+        untouched.append(
+            {
+                "surface": "user @Aiya_Quazar bio/about",
+                "reason": "нет user-сессии, bio не трогал",
+            }
+        )
+    else:
+        untouched.append(
+            {
+                "surface": "user @Aiya_Quazar bio/about",
+                "reason": (
+                    "user-сессия есть, но Bot API bio не умеет; "
+                    "Telethon-запись не выполнял в этом прогоне"
+                ),
+            }
+        )
+
+    bot_id = None
+    try:
+        me = telegram_api("getMe").get("result") or {}
+        if me.get("id") is not None:
+            bot_id = int(me.get("id"))
+    except Exception as e:
+        return {
+            "ok": False,
+            "cmd": "telegram-profile-update",
+            "error": _tg_redact(str(e)),
+            "reply": "getMe не удался — описания не трогаю.",
+        }
+
+    surfaces.extend(_update_bot_descriptions())
+
+    reg = load_channels_registry()
+    channel_id = ""
+    channel_user = ""
+    for entry in list(reg.get("telegram") or []):
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or "").strip()
+        if not cid:
+            continue
+        username = (entry.get("username") or "").strip()
+        title = (entry.get("title") or "").strip()
+        kind = (entry.get("kind") or "chat").strip() or "chat"
+        surfaces.extend(
+            _update_one_chat_description(cid, title, username, kind, bot_id)
+        )
+        if kind == "channel" and not channel_id:
+            channel_id = cid
+            channel_user = username
+
+    if channel_id:
+        surfaces.append(_maybe_post_channel_contacts(channel_id, channel_user))
+    else:
+        untouched.append(
+            {
+                "surface": "channel contact post",
+                "reason": "в реестре нет канала",
+            }
+        )
+
+    ok_like = {"ok", "unchanged", "skipped", "no_room"}
+    hard_fail = [s for s in surfaces if s.get("status") not in ok_like]
+    wrote = [s for s in surfaces if s.get("status") == "ok"]
+    bits = [f"{s['surface']}: {s['status']}" for s in surfaces]
+    reply = "Telegram-профили: " + "; ".join(bits[:12])
+    if not wrote and not hard_fail:
+        reply += ". Повторный запуск не плодит блоки"
+    return {
+        "ok": True,
+        "cmd": "telegram-profile-update",
+        "surfaces": surfaces,
+        "untouched": untouched,
+        "wrote": len(wrote),
+        "denied": len(hard_fail),
+        "reply": reply.rstrip(".") + ".",
+    }
 
 
 def _registry_empty() -> dict:
@@ -4057,6 +4747,16 @@ def detect_cmd(text: str) -> str:
     ):
         return "channels-status"
     if any(k in low for k in ("телеграм", "telegram", "тг канал", "tg канал")):
+        if any(
+            k in low
+            for k in (
+                "profile-update",
+                "описан",
+                "setchatdescription",
+                "setmydescription",
+            )
+        ):
+            return "telegram-profile-update"
         if any(k in low for k in ("статус", "status", "бот")):
             return "telegram-status"
         return "telegram-updates"
@@ -4125,7 +4825,9 @@ def format_reply(cmd: str, data: dict) -> str:
             "status, comments, pending (все выданные каналы), usefulness, reply, scopes, "
             "watchlist, sync-likes. Почта — mail-status, mail-inbox "
             "(все выданные ящики: algonizmail, quazardr, …). "
-            "Telegram — telegram-status, telegram-updates, telegram-send. "
+            "Telegram — telegram-status, telegram-updates, telegram-send, "
+            "telegram-profile-update (описание канала/чата, бот, пин «о канале», "
+            "один пост связи; без дублей, title не менять). "
             "Реестр всех когда-либо данных каналов — channels-status "
             "(YouTube + Telegram + почта; только добавляет, не забывает). "
             "Ролик: video-update --parent VIDEO_ID --text DESC [--handle TITLE] "
@@ -4146,7 +4848,8 @@ def main() -> int:
         "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее. "
         "channels-status: реестр всех когда-либо данных каналов. "
         "video-update: доступ по всем ключам, иначе очередь pending-actions. "
-        "channel-update: заменить footer связи в описании канала (полный brandingSettings).",
+        "channel-update: заменить footer связи в описании канала (полный brandingSettings). "
+        "telegram-profile-update: дописать YouTube в описания Telegram без затирания.",
     )
     ap.add_argument("text", nargs="*")
     ap.add_argument(
@@ -4167,6 +4870,7 @@ def main() -> int:
             "telegram-status",
             "telegram-updates",
             "telegram-send",
+            "telegram-profile-update",
             "channels-status",
             "video-update",
             "channel-update",
@@ -4207,6 +4911,8 @@ def main() -> int:
         data = cmd_telegram_updates(limit=args.limit)
     elif cmd == "telegram-send":
         data = cmd_telegram_send(args.reply_text, args.channel, args.parent)
+    elif cmd == "telegram-profile-update":
+        data = cmd_telegram_profile_update()
     elif cmd == "channels-status":
         data = cmd_channels_status()
     elif cmd == "video-update":
@@ -4291,6 +4997,10 @@ def main() -> int:
             "descriptionBefore",
             "descriptionAfter",
         ):
+            if key in data:
+                result[key] = data[key]
+    if cmd == "telegram-profile-update" and isinstance(data, dict):
+        for key in ("surfaces", "untouched", "wrote", "denied"):
             if key in data:
                 result[key] = data[key]
     out(result)

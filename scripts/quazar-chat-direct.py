@@ -2191,6 +2191,10 @@ def compose_telegram_reply(
         f"Сообщение:\n{text}"
     )
 
+    if qd is not None and qd.is_telegram_help_command(text):
+        help_body = qd.telegram_help_text()
+        log(f"TELEGRAM_COMPOSE src=help first_intro=False n={len(help_body)}")
+        return help_body[:900], False
     if is_director_order(text, peer):
         log("TELEGRAM_DIRECTOR_ORDER")
         reply = maybe_ask_cursor_fallback(
@@ -2258,6 +2262,13 @@ def compose_telegram_reply(
             reply = intro + " " + reply
         elif site.split("//")[-1].split("/")[0] not in low and "quazar.website" not in low:
             reply = reply.rstrip() + f" Сайт: {site}"
+        if "youtube.com/@algonizm_aya" not in low and "@algonizm_aya" not in low:
+            reply = (
+                reply.rstrip()
+                + " YouTube: https://www.youtube.com/@algonizm_aya · "
+                "https://www.youtube.com/@QuazarDigitalRepublic. "
+                "Общаться можно и на YouTube."
+            )
     log(f"TELEGRAM_COMPOSE src={src} first_intro={first_intro} n={len(reply)}")
     return reply[:900], first_intro
 
