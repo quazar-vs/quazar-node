@@ -119,7 +119,11 @@ pub(crate) async fn verify_recaptcha_with_ip(
         form.push(("remoteip", ip.to_string()));
     }
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("reCAPTCHA client: {e}"))?;
     let resp = client
         .post("https://www.google.com/recaptcha/api/siteverify")
         .form(&form)

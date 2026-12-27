@@ -369,21 +369,9 @@ pub async fn send_code_handler(
     let email = normalize_email(&req.email);
     let ip = client_ip(connect_info.as_ref());
 
-    // Phase D: reCAPTCHA before email OTP when configured.
-    if crate::applications::recaptcha_required() {
-        let token = req.captcha_token.as_deref().unwrap_or("").trim();
-        if token.is_empty() {
-            return response::bad_request("Пройдите reCAPTCHA перед отправкой кода");
-        }
-        if let Err(msg) =
-            crate::applications::verify_recaptcha_with_ip(token, Some(&ip)).await
-        {
-            tracing::warn!(error = %msg, "recaptcha verify failed on send-code");
-            return response::bad_request(msg);
-        }
-    }
-
-    // Citizens may verify email for portal chat; apply/my-applications still gate separately.
+    // OTP is IP-rate-limited. reCAPTCHA lives in another page script and often
+    // never loads from RU; it must not block the registration letter.
+    // Captcha remains on citizenship apply.
 
     match issue_verification_code(&email, &ip).await {
         Ok(_code) => {

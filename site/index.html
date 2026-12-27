@@ -3861,7 +3861,9 @@ body.modal-open { overflow: hidden; }
         document.body.classList.add('modal-open');
         resetRegisterModal();
         updateRegisterLinkLabel();
-        ensureRegisterRecaptcha().catch(function () { /* ignore */ });
+        if (typeof ensureRegisterRecaptcha === 'function') {
+          ensureRegisterRecaptcha().catch(function () { /* ignore */ });
+        }
         regEmailInput.focus();
       }
 
@@ -3917,11 +3919,9 @@ body.modal-open { overflow: hidden; }
         };
         savePendingRegistration(pending);
 
-        var captcha_token = getRegisterCaptchaToken();
-        if ((recaptchaRequired || recaptchaSiteKey) && !captcha_token) {
-          var capErr = document.getElementById('regCaptchaError');
-          if (capErr) capErr.classList.add('show');
-          return Promise.reject(new Error('Пройдите проверку reCAPTCHA'));
+        var captcha_token = '';
+        if (typeof getRegisterCaptchaToken === 'function') {
+          try { captcha_token = getRegisterCaptchaToken() || ''; } catch (_) {}
         }
         var capErr2 = document.getElementById('regCaptchaError');
         if (capErr2) capErr2.classList.remove('show');
@@ -3974,19 +3974,23 @@ body.modal-open { overflow: hidden; }
 
         var email = regEmailInput.value.trim();
         setRegisterSubmitting(true);
-
-        requestVerificationCode(email)
-          .catch(function (err) {
-            clearPendingRegistration();
-            clearVerifiedEmail();
-            var message = err.name === 'AbortError'
-              ? 'Превышено время ожидания. Проверьте соединение и попробуйте снова.'
-              : (err.message || 'Не удалось отправить код. Попробуйте позже или напишите на algonizmail@gmail.com');
-            showRegisterError(registerError, message);
-          })
-          .finally(function () {
-            setRegisterSubmitting(false);
-          });
+        try {
+          requestVerificationCode(email)
+            .catch(function (err) {
+              clearPendingRegistration();
+              clearVerifiedEmail();
+              var message = err.name === 'AbortError'
+                ? 'Превышено время ожидания. Проверьте соединение и попробуйте снова.'
+                : (err.message || 'Не удалось отправить код. Попробуйте позже или напишите на algonizmail@gmail.com');
+              showRegisterError(registerError, message);
+            })
+            .finally(function () {
+              setRegisterSubmitting(false);
+            });
+        } catch (err) {
+          setRegisterSubmitting(false);
+          showRegisterError(registerError, (err && err.message) || 'Не удалось отправить код.');
+        }
       });
 
       verifyForm.addEventListener('submit', function (e) {
@@ -4054,9 +4058,13 @@ body.modal-open { overflow: hidden; }
         resendCodeBtn.disabled = true;
         resendCodeBtn.textContent = '⏳ Отправка...';
 
+        var resendCaptcha = '';
+        if (typeof getRegisterCaptchaToken === 'function') {
+          try { resendCaptcha = getRegisterCaptchaToken() || ''; } catch (_) {}
+        }
         quazarApiPost('/auth/register/send-code', {
           email: pending.email,
-          captcha_token: getRegisterCaptchaToken() || undefined
+          captcha_token: resendCaptcha || undefined
         })
           .then(function () {
             pending.expires = Date.now() + CODE_TTL_MS;
@@ -4984,10 +4992,18 @@ body.modal-open { overflow: hidden; }
             resolve();
             return;
           }
+          var settled = false;
+          function done(ok, err) {
+            if (settled) return;
+            settled = true;
+            if (ok) resolve();
+            else reject(err || new Error('Не удалось загрузить reCAPTCHA'));
+          }
+          setTimeout(function () { done(false, new Error('reCAPTCHA timeout')); }, 8000);
           var existing = document.querySelector('script[data-quazar-recaptcha]');
           if (existing) {
-            existing.addEventListener('load', function () { resolve(); });
-            existing.addEventListener('error', function () { reject(new Error('reCAPTCHA script failed')); });
+            existing.addEventListener('load', function () { done(true); });
+            existing.addEventListener('error', function () { done(false); });
             return;
           }
           var s = document.createElement('script');
@@ -4995,8 +5011,8 @@ body.modal-open { overflow: hidden; }
           s.async = true;
           s.defer = true;
           s.dataset.quazarRecaptcha = '1';
-          s.onload = function () { resolve(); };
-          s.onerror = function () { reject(new Error('Не удалось загрузить reCAPTCHA')); };
+          s.onload = function () { done(true); };
+          s.onerror = function () { done(false); };
           document.head.appendChild(s);
         });
       }
