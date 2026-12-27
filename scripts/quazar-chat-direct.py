@@ -2271,8 +2271,19 @@ def compose_telegram_reply(
     return reply[:900], False
 
 
+def _mail_is_otp_or_system(item: dict) -> bool:
+    subj = (item.get("subject") or "").lower()
+    snip = (item.get("snippet") or "").lower()
+    blob = f"{subj} {snip}"
+    if "код подтверждения" in blob or "verification code" in blob:
+        return True
+    if "регистрац" in subj and "квазар" in blob:
+        return True
+    return False
+
+
 def process_mail_events(st: dict, chat_key: str) -> None:
-    """Poll Aiya Gmail via svyaznoy; announce new mail in chat as it arrives."""
+    """Poll Aiya Gmail via svyaznoy. Never dump mailbox into the public site chat."""
     now_ts = time.time()
     last = float(st.get("mail_poll_ts") or 0)
     interval = float(os.environ.get("QUAZAR_MAIL_POLL_SEC", "45"))
@@ -2316,13 +2327,12 @@ def process_mail_events(st: dict, chat_key: str) -> None:
         subj = item.get("subject") or "(без темы)"
         snip = (item.get("snippet") or "").strip()
         mbox = item.get("mailbox") or "algonizmail@gmail.com"
+        if _mail_is_otp_or_system(item):
+            log(f"MAIL_SKIP_OTP {mbox} {mid[:24]}")
+            continue
         log(f"MAIL_EVENT {mbox} {mid[:24]} {subj[:80]}")
-        lines = [f"Почта Айи ({mbox}): новое письмо.", f"От: {frm}", f"Тема: {subj}"]
         low = f"{subj} {snip}".lower()
-        if "youtube" in low and ("приглаш" in low or "invite" in low or "редактор" in low):
-            lines.append(f"Это приглашение на канал YouTube — примите его в Gmail под {mbox}.")
-        elif "заявка" in low and "граждан" in low:
-            lines.append("Похоже на заявку на гражданство — разберу по тексту.")
+        if "заявка" in low and "граждан" in low:
             http_json(
                 f"{CHAT_BASE.rstrip('/')}/applications/email/parse",
                 method="POST",
@@ -2330,9 +2340,7 @@ def process_mail_events(st: dict, chat_key: str) -> None:
                 headers={"Authorization": f"Bearer {chat_key}"},
                 timeout=30,
             )
-        elif snip:
-            lines.append(snip[:220])
-        send_chat("\n".join(lines))
+        # Site chat is for people talking to Aiya — not a mailbox mirror.
 
     for inv in invites:
         iid = str((inv or {}).get("id") or "")

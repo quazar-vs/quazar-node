@@ -27,6 +27,7 @@ static PUBLIC_REGISTER_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 static PUBLIC_AUTH_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 static PUBLIC_APPLICATION_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 static PUBLIC_ABUSE_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
+static PUBLIC_CHAT_LIMITER: OnceLock<Arc<KeyedLimiter>> = OnceLock::new();
 
 fn is_card_resource_path(path: &str) -> bool {
     if path == "/resources/usable" {
@@ -100,6 +101,12 @@ fn public_abuse_limiter() -> Arc<KeyedLimiter> {
         .clone()
 }
 
+fn public_chat_limiter() -> Arc<KeyedLimiter> {
+    PUBLIC_CHAT_LIMITER
+        .get_or_init(|| per_minute_limiter(60))
+        .clone()
+}
+
 /// Register / citizenship apply: 5 req/min per IP.
 fn is_public_register_path(path: &str) -> bool {
     path == "/api/register"
@@ -126,14 +133,17 @@ fn is_public_application_path(path: &str) -> bool {
         || path.starts_with("/api/application/")
         || path == "/api/my-applications"
         || path == "/api/citizens"
-        || path == "/api/chat/candidate/messages"
-        || path == "/api/chat/candidate/send"
         || path == "/api/mayor/application"
         || path == "/api/mayor/setup-package"
         || path.starts_with("/api/mayor/status/")
         || path == "/api/mayor/node-started"
         || path == "/api/mayor/confirm"
         || path.starts_with("/api/public/market/")
+}
+
+/// Portal chat poll + send — 60 req/min per IP (UI polls ~every 8s).
+fn is_public_chat_path(path: &str) -> bool {
+    path == "/api/chat/candidate/messages" || path == "/api/chat/candidate/send"
 }
 
 /// Other abuse-sensitive public endpoints — 20 req/min per IP.
@@ -320,6 +330,8 @@ pub async fn public_rate_limit_middleware(
         Some(public_register_limiter())
     } else if is_public_auth_path(path) {
         Some(public_auth_limiter())
+    } else if is_public_chat_path(path) {
+        Some(public_chat_limiter())
     } else if is_public_application_path(path) {
         Some(public_application_limiter())
     } else if is_public_abuse_path(path) {
@@ -537,5 +549,14 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(!allows_same_origin_write(&headers));
+    }
+
+    #[test]
+    fn chat_poll_is_not_on_application_limiter() {
+        assert!(is_public_chat_path("/api/chat/candidate/messages"));
+        assert!(is_public_chat_path("/api/chat/candidate/send"));
+        assert!(!is_public_application_path("/api/chat/candidate/messages"));
+        assert!(!is_public_application_path("/api/chat/candidate/send"));
+        assert!(is_public_application_path("/api/my-applications"));
     }
 }

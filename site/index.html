@@ -4168,7 +4168,7 @@ body.modal-open { overflow: hidden; }
       var CHAT_CHANNEL_ID = 'quazar_chat';
       var CHAT_UI_TTL_MS = 15 * 60 * 1000;
       var CHAT_UI_SWEEP_MS = 60 * 1000;
-      var CHAT_CANDIDATE_POLL_MS = 5000;
+      var CHAT_CANDIDATE_POLL_MS = 8000;
       var chatApiKeyInput = document.getElementById('chatApiKey');
       var chatConnectBtn = document.getElementById('chatConnectBtn');
       var chatDisconnectBtn = document.getElementById('chatDisconnectBtn');
@@ -4266,6 +4266,18 @@ body.modal-open { overflow: hidden; }
         return '';
       }
 
+      function isChatRateLimitError(err) {
+        var msg = String((err && err.message) || err || '');
+        return msg.indexOf('Rate limit exceeded') !== -1 || msg.indexOf('rate limit') !== -1;
+      }
+
+      function chatErrorText(err, fallback) {
+        if (isChatRateLimitError(err)) {
+          return 'Слишком много запросов к чату. Подождите несколько секунд и напишите снова.';
+        }
+        return (err && err.message) || fallback || 'Ошибка чата';
+      }
+
       function isChatMessageVisible(msg) {
         if (!msg) return false;
         if (msg.crossChannel && msg.crossChannel.sourceChannel === 'tui') return false;
@@ -4273,6 +4285,9 @@ body.modal-open { overflow: hidden; }
         if (msg.citizen_id === 'system_bot' && msg.citizen_name && msg.citizen_name.endsWith(' [tui]')) {
           return false;
         }
+        var content = String(msg.content || '');
+        if (content.indexOf('Почта Айи') === 0) return false;
+        if (content.indexOf('Код подтверждения регистрации') !== -1) return false;
         if (!msg.created_at) return true;
         var ts = Date.parse(msg.created_at);
         if (isNaN(ts)) return true;
@@ -4626,6 +4641,12 @@ body.modal-open { overflow: hidden; }
               handleCandidateSessionExpired(err);
               return;
             }
+            if (isChatRateLimitError(err)) {
+              setChatStatus('error', chatErrorText(err));
+              startChatCandidatePoll();
+              updateChatAuthPanels();
+              return;
+            }
             setChatStatus('error', (err && err.message) || 'Не удалось загрузить чат');
             enableChatUi(false);
             chatMode = null;
@@ -4776,7 +4797,7 @@ body.modal-open { overflow: hidden; }
               handleCandidateSessionExpired(err);
               return;
             }
-            setChatStatus('error', (err && err.message) || 'Не удалось отправить сообщение');
+            setChatStatus('error', chatErrorText(err, 'Не удалось отправить сообщение'));
           }).finally(function () {
             chatSendBtn.disabled = false;
             chatInput.focus();
