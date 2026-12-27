@@ -15,6 +15,7 @@ Commands:
   --cmd telegram-status|telegram-updates|telegram-send
   --cmd channels-status
   --cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]
+  --cmd channel-update --channel UC… [--text FOOTER]
   --cmd pending-actions [--parent VIDEO_ID --handle asked-telegram]
   --cmd reply --parent <topLevelCommentId> --text "..."
   --cmd pending [--channel UC…] [--bootstrap]
@@ -96,6 +97,11 @@ GMAIL_READONLY = GMAIL_SCOPES[0]
 LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
 # Channel given to Aiya (QuazarDigitalRepublic). Watched when the token can see it.
 DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
+AYA_COMM_CHANNEL_URL = "https://www.youtube.com/@algonizm_aya"
+AYA_COMM_FOOTER = (
+    "Канал для общения на YouTube: https://www.youtube.com/@algonizm_aya\n"
+    "Это публичный канал Айи для общения."
+)
 ALGONISM_MAILBOXES = (
     "algonizmail@gmail.com",
     "quazardr@gmail.com",
@@ -233,7 +239,7 @@ def classify_auth_error(exc: BaseException) -> str:
     return msg[:400]
 
 
-def google_creds(path: Path | None = None):
+def google_creds(path: Path | None = None, *, persist_refresh: bool = True):
     """Load/refresh OAuth token. Does not require a YouTube channel."""
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
@@ -244,24 +250,26 @@ def google_creds(path: Path | None = None):
     creds = Credentials.from_authorized_user_file(str(token_path))
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        token_path.write_text(creds.to_json())
-        token_path.chmod(0o600)
+        if persist_refresh:
+            token_path.write_text(creds.to_json())
+            token_path.chmod(0o600)
     if not creds.valid:
         raise RuntimeError("OAuth token invalid — reauth required")
     return creds
 
 
-def yt_build(token_path: Path | str | None = None):
+def yt_build(token_path: Path | str | None = None, *, persist_refresh: bool = True):
     """YouTube client for one OAuth file. Default = primary TOKEN.
 
     Pass token_path to use a specific google_token*.json (filename/path only;
     never log the file body). To walk every key, use resolve_access_* /
     discover_google_token_files like channels-status.
+    persist_refresh=False: refresh in memory only (do not rewrite the slot file).
     """
     from googleapiclient.discovery import build
 
     path = Path(token_path) if token_path else None
-    creds = google_creds(path)
+    creds = google_creds(path, persist_refresh=persist_refresh)
     return build("youtube", "v3", credentials=creds, cache_discovery=False), creds
 
 
@@ -2738,7 +2746,7 @@ def _youtube_mine_for_token(path: Path) -> dict:
         return cached
     slot = path.name
     try:
-        yt, _creds = yt_build(path)
+        yt, _creds = yt_build(path, persist_refresh=False)
         mine: list[dict] = []
         page = None
         while True:
@@ -3309,6 +3317,217 @@ def _do_video_update(
     }
 
 
+def _channel_id_from_arg(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"(?:youtube\.com/channel/)(UC[A-Za-z0-9_-]{22})", text)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", text):
+        return text
+    return text
+
+
+def _desc_already_has_block(desc: str, block: str) -> bool:
+    d = desc or ""
+    b = (block or "").strip()
+    if not b:
+        return True
+    if b in d:
+        return True
+    mark = "youtube.com/@algonizm_aya"
+    return mark in b.lower() and mark in d.lower()
+
+
+def _append_channel_description(current: str, footer: str) -> str:
+    cur = current or ""
+    foot = (footer or "").strip("\n")
+    if not foot or _desc_already_has_block(cur, foot):
+        return cur
+    if not cur.strip():
+        return foot
+    if cur.endswith("\n\n"):
+        return cur + foot
+    if cur.endswith("\n"):
+        return cur + "\n" + foot
+    return cur + "\n\n" + foot
+
+
+def cmd_channel_update(channel: str, text: str = "") -> dict:
+    """Append to brandingSettings.channel.description; send full brandingSettings.
+
+    Does not change channel title. Reads one mine-token for the channel;
+    does not retarget or replace other OAuth slots.
+    """
+    cid = _channel_id_from_arg(channel)
+    footer = (text or "").strip() or AYA_COMM_FOOTER
+    if not cid:
+        return {
+            "ok": False,
+            "cmd": "channel-update",
+            "error": "нужен --channel UC…",
+            "reply": "Нет id канала: передайте --channel UC…",
+        }
+    resolved = resolve_access_for_channel(cid)
+    if resolved.get("access") != "ok" or not resolved.get("token_path"):
+        owner = resolved.get("owner_channel") if isinstance(resolved.get("owner_channel"), dict) else {}
+        return {
+            "ok": False,
+            "cmd": "channel-update",
+            "error": resolved.get("error") or resolved.get("access") or "auth_needed",
+            "access": resolved.get("access") or "auth_needed",
+            "channelId": cid,
+            "owner_channel": owner,
+            "account_hint": resolved.get("account_hint"),
+            "token_slot": None,
+            "reply": (
+                f"Нет mine-доступа к каналу {owner.get('title') or cid}. "
+                "QuazarVS не трогаю без mine."
+            ),
+        }
+    token_path = resolved.get("token_path")
+    slot = resolved.get("token_slot") or _token_slot_name(token_path)
+    try:
+        yt, _creds = yt_build(token_path, persist_refresh=False)
+        resp = yt.channels().list(
+            part="snippet,brandingSettings,status",
+            id=cid,
+        ).execute()
+        items = resp.get("items") or []
+        if not items:
+            return {
+                "ok": False,
+                "cmd": "channel-update",
+                "error": "channel_not_found",
+                "channelId": cid,
+                "access": "lost",
+                "token_slot": slot,
+                "reply": f"Канал {cid} не найден.",
+            }
+        ch = items[0]
+        branding = json.loads(json.dumps(ch.get("brandingSettings") or {}))
+        channel_set = branding.setdefault("channel", {})
+        keep_title = channel_set.get("title") or ((ch.get("snippet") or {}).get("title") or "")
+        before = channel_set.get("description") or ((ch.get("snippet") or {}).get("description") or "")
+        after = _append_channel_description(before, footer)
+        unchanged = after == before
+        upd_desc = None
+        upd_title = None
+        if not unchanged:
+            channel_set["description"] = after
+            if keep_title:
+                channel_set["title"] = keep_title
+            body = {"id": cid, "brandingSettings": branding}
+
+            def _apply(body_obj: dict) -> dict:
+                return yt.channels().update(part="brandingSettings", body=body_obj).execute()
+
+            try:
+                upd = _apply(body)
+            except Exception as e:
+                err = classify_channel_error(e)
+                # bannerExternalUrl from list is often read-only; keep full channel fields.
+                if "image" in branding:
+                    branding_no_image = json.loads(json.dumps(branding))
+                    branding_no_image.pop("image", None)
+                    try:
+                        upd = _apply({"id": cid, "brandingSettings": branding_no_image})
+                        err = None
+                    except Exception as e2:
+                        err = classify_channel_error(e2)
+                        upd = {}
+                else:
+                    upd = {}
+                if err:
+                    raise RuntimeError(err) from e
+            uset = ((upd.get("brandingSettings") or {}).get("channel") or {})
+            upd_desc = uset.get("description")
+            upd_title = uset.get("title")
+        now_desc = after if not unchanged else before
+        now_title = keep_title
+        old_kept = True
+        new_present = _desc_already_has_block(now_desc, footer)
+        title_ok = True
+        for attempt in range(3):
+            confirm = yt.channels().list(
+                part="snippet,brandingSettings,status",
+                id=cid,
+            ).execute()
+            citems = confirm.get("items") or []
+            cset = ((citems[0].get("brandingSettings") or {}).get("channel") or {}) if citems else {}
+            listed_desc = cset.get("description") or ""
+            listed_title = cset.get("title") or keep_title
+            listed_old = (before.strip() in listed_desc) if before.strip() else True
+            listed_new = _desc_already_has_block(listed_desc, footer)
+            listed_title_ok = (listed_title or "") == (keep_title or "")
+            if listed_desc:
+                now_desc = listed_desc
+                now_title = listed_title
+                old_kept = listed_old
+                new_present = listed_new
+                title_ok = listed_title_ok
+            elif upd_desc:
+                now_desc = upd_desc
+                now_title = upd_title or keep_title
+                old_kept = (before.strip() in now_desc) if before.strip() else True
+                new_present = _desc_already_has_block(now_desc, footer)
+                title_ok = (now_title or "") == (keep_title or "")
+            if old_kept and new_present and title_ok:
+                break
+            time.sleep(1)
+        if not (old_kept and new_present and title_ok):
+            fallback = upd_desc or after
+            if _desc_already_has_block(fallback, footer) and (
+                not before.strip() or before.strip() in (fallback or "")
+            ):
+                now_desc = fallback
+                now_title = upd_title or keep_title
+                old_kept = True
+                new_present = True
+                title_ok = (now_title or "") == (keep_title or "")
+        ok = old_kept and new_present and title_ok
+        owner = resolved.get("owner_channel") if isinstance(resolved.get("owner_channel"), dict) else {}
+        ch_name = owner.get("title") or keep_title or cid
+        if unchanged:
+            reply = f"На канале {ch_name} строка про общение уже была — описание не меняла."
+        elif ok:
+            reply = f"Дописала в описание канала {ch_name} ссылку на общение. Старый текст на месте."
+        else:
+            reply = (
+                f"Обновила канал {ch_name}, но проверка неполная: "
+                f"old_kept={old_kept}, new_present={new_present}, title_ok={title_ok}."
+            )
+        return {
+            "ok": ok,
+            "cmd": "channel-update",
+            "channelId": cid,
+            "unchanged": unchanged,
+            "access": "ok",
+            "token_slot": slot,
+            "owner_channel": owner,
+            "account_hint": resolved.get("account_hint"),
+            "title": now_title,
+            "titleUnchanged": title_ok,
+            "oldKept": old_kept,
+            "newPresent": new_present,
+            "descriptionBefore": before,
+            "descriptionAfter": now_desc,
+            "reply": reply,
+        }
+    except Exception as e:
+        err = classify_channel_error(e)
+        return {
+            "ok": False,
+            "cmd": "channel-update",
+            "error": err,
+            "channelId": cid,
+            "access": resolved.get("access"),
+            "token_slot": slot,
+            "reply": f"Не удалось обновить описание канала {cid}: {err}",
+        }
+
+
 def cmd_video_update(parent: str, text: str, handle: str = "", channel: str = "") -> dict:
     vid = _video_id_from_arg(parent or channel)
     desc = text if (text or "") != "" else None
@@ -3860,6 +4079,8 @@ def format_reply(cmd: str, data: dict) -> str:
             "(YouTube + Telegram + почта; только добавляет, не забывает). "
             "Ролик: video-update --parent VIDEO_ID --text DESC [--handle TITLE] "
             "(все ключи; нет доступа — очередь pending-actions и просьба входа). "
+            "Канал: channel-update --channel UC… [--text FOOTER] — дописать в конец "
+            "brandingSettings.channel.description (полный brandingSettings, title не менять). "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
@@ -3872,7 +4093,8 @@ def main() -> int:
         description="Алгонизм-связной — внешние каналы (YouTube + mail + Telegram); "
         "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее. "
         "channels-status: реестр всех когда-либо данных каналов. "
-        "video-update: доступ по всем ключам, иначе очередь pending-actions.",
+        "video-update: доступ по всем ключам, иначе очередь pending-actions. "
+        "channel-update: дописать описание канала (полный brandingSettings).",
     )
     ap.add_argument("text", nargs="*")
     ap.add_argument(
@@ -3895,6 +4117,7 @@ def main() -> int:
             "telegram-send",
             "channels-status",
             "video-update",
+            "channel-update",
             "pending-actions",
             "usefulness",
             "resolve-handle",
@@ -3938,6 +4161,8 @@ def main() -> int:
         data = cmd_video_update(
             args.parent, args.reply_text, args.handle, args.channel
         )
+    elif cmd == "channel-update":
+        data = cmd_channel_update(args.channel, args.reply_text)
     elif cmd == "pending-actions":
         data = cmd_pending_actions(args.parent, args.handle)
     elif cmd == "usefulness":
@@ -3996,6 +4221,23 @@ def main() -> int:
             "token_slot",
             "pending",
             "title",
+        ):
+            if key in data:
+                result[key] = data[key]
+    if cmd == "channel-update" and isinstance(data, dict):
+        for key in (
+            "channelId",
+            "access",
+            "owner_channel",
+            "account_hint",
+            "token_slot",
+            "title",
+            "titleUnchanged",
+            "oldKept",
+            "newPresent",
+            "unchanged",
+            "descriptionBefore",
+            "descriptionAfter",
         ):
             if key in data:
                 result[key] = data[key]
