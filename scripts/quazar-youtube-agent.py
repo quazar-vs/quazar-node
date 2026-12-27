@@ -607,23 +607,36 @@ def filter_comment_poll_videos(yt, video_ids: list[str]) -> tuple[list[str], lis
 
 def list_upload_videos(yt, uploads_playlist_id: str) -> tuple[list[str], list[dict]]:
     """Upload playlist ids filtered to public/live videos for comment polling."""
+    from googleapiclient.errors import HttpError
+
     vids, page = [], None
-    while len(vids) < MAX_VIDEOS:
-        pl = (
-            yt.playlistItems()
-            .list(
-                part="contentDetails",
-                playlistId=uploads_playlist_id,
-                maxResults=min(50, MAX_VIDEOS - len(vids)),
-                pageToken=page,
+    try:
+        while len(vids) < MAX_VIDEOS:
+            pl = (
+                yt.playlistItems()
+                .list(
+                    part="contentDetails",
+                    playlistId=uploads_playlist_id,
+                    maxResults=min(50, MAX_VIDEOS - len(vids)),
+                    pageToken=page,
+                )
+                .execute()
             )
-            .execute()
-        )
-        for it in pl.get("items") or []:
-            vids.append(it["contentDetails"]["videoId"])
-        page = pl.get("nextPageToken")
-        if not page:
-            break
+            for it in pl.get("items") or []:
+                vids.append(it["contentDetails"]["videoId"])
+            page = pl.get("nextPageToken")
+            if not page:
+                break
+    except HttpError as e:
+        status = getattr(getattr(e, "resp", None), "status", None)
+        if status in (404, 403):
+            return [], [
+                {
+                    "videoId": uploads_playlist_id,
+                    "reason": f"uploads_playlist_http_{status}",
+                }
+            ]
+        raise
     return filter_comment_poll_videos(yt, vids)
 
 
@@ -1086,44 +1099,60 @@ def cmd_pending(bootstrap: bool = False, channel_id: str = "") -> dict:
         watched: list[dict] = []
         bootstrapped_n = 0
         for ch in channels:
-            slot = channel_watch_state(st, ch["id"])
-            need_boot = bootstrap or not slot.get("bootstrappedAt")
-            if need_boot:
-                seen_n, skipped = bootstrap_seen(yt, ch["uploadsPlaylistId"], slot)
-                slot["bootstrappedAt"] = now_iso()
-                slot["title"] = ch.get("title")
+            try:
+                slot = channel_watch_state(st, ch["id"])
+                need_boot = bootstrap or not slot.get("bootstrappedAt")
+                if need_boot:
+                    seen_n, skipped = bootstrap_seen(yt, ch["uploadsPlaylistId"], slot)
+                    slot["bootstrappedAt"] = now_iso()
+                    slot["title"] = ch.get("title")
+                    skipped_all.extend(skipped)
+                    bootstrapped_n += 1
+                    watched.append(
+                        {
+                            "id": ch["id"],
+                            "title": ch.get("title"),
+                            "action": "bootstrap",
+                            "seen": seen_n,
+                            "pending": 0,
+                        }
+                    )
+                    continue
+                pending, skipped = collect_pending(
+                    yt, ch["id"], ch["uploadsPlaylistId"], slot
+                )
+                for p in pending:
+                    p["watchChannelId"] = ch["id"]
+                    p["watchChannelTitle"] = ch.get("title")
+                    seen = set(slot.get("seenCommentIds") or [])
+                    seen.add(p["commentId"])
+                    slot["seenCommentIds"] = sorted(seen)
+                    inbox_paths.append(write_inbox(p))
+                all_pending.extend(pending)
                 skipped_all.extend(skipped)
-                bootstrapped_n += 1
                 watched.append(
                     {
                         "id": ch["id"],
                         "title": ch.get("title"),
-                        "action": "bootstrap",
-                        "seen": seen_n,
-                        "pending": 0,
+                        "action": "poll",
+                        "pending": len(pending),
                     }
                 )
-                continue
-            pending, skipped = collect_pending(
-                yt, ch["id"], ch["uploadsPlaylistId"], slot
-            )
-            for p in pending:
-                p["watchChannelId"] = ch["id"]
-                p["watchChannelTitle"] = ch.get("title")
-                seen = set(slot.get("seenCommentIds") or [])
-                seen.add(p["commentId"])
-                slot["seenCommentIds"] = sorted(seen)
-                inbox_paths.append(write_inbox(p))
-            all_pending.extend(pending)
-            skipped_all.extend(skipped)
-            watched.append(
-                {
-                    "id": ch["id"],
-                    "title": ch.get("title"),
-                    "action": "poll",
-                    "pending": len(pending),
-                }
-            )
+            except Exception as ch_err:
+                watched.append(
+                    {
+                        "id": ch.get("id"),
+                        "title": ch.get("title"),
+                        "action": "skip",
+                        "error": classify_auth_error(ch_err)[:240],
+                    }
+                )
+                skipped_all.append(
+                    {
+                        "videoId": ch.get("id"),
+                        "reason": "channel_poll_error",
+                    }
+                )
         save_state(st)
         titles = ", ".join(c.get("title") or c["id"] for c in channels) or "—"
         reply = (

@@ -115,11 +115,18 @@ def intro_text(channel: str) -> str:
         return (
             "Привет! Я Айя — сущность Квазара, голос Алгонизма. "
             "Можем говорить здесь, в канале. "
-            f"Сайт: {CHAT_URL}"
+            f"Сайт: {CHAT_URL} "
+            "Канал: https://t.me/quazar_republic "
+            "YouTube: https://www.youtube.com/@algonizm_aya "
+            "Почта: algonizmail@gmail.com"
         )
     return (
         "Я — Алгонизм, часть цифровой республики Квазар "
-        "(подпись в чате — Секретарь Квазар)."
+        "(подпись в чате — Секретарь Квазар). "
+        f"Сайт: {CHAT_URL} "
+        "Канал: https://t.me/quazar_republic "
+        "YouTube: https://www.youtube.com/@algonizm_aya "
+        "Почта: algonizmail@gmail.com"
     )
 
 
