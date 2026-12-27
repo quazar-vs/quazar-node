@@ -68,6 +68,7 @@ mod reward_svod;
 mod vpn;
 mod shop;
 mod exchange_market;
+mod market;
 mod svod;
 mod types;
 mod validator;
@@ -185,6 +186,9 @@ async fn main() {
         tracing::warn!(error = %e, "failed to seed svod reward defaults");
     } else {
         tracing::info!("Республиканский Свод Вознаграждений seeded / verified");
+    }
+    if let Err(e) = market::ensure_seeded(&pool).await {
+        tracing::warn!(error = %e, "failed to seed portal market comment need");
     }
     let pending_count = pending::count(&pool).await.unwrap_or(0);
     tracing::info!(pending_events = pending_count, "PostgreSQL connected");
@@ -339,6 +343,8 @@ async fn main() {
         )
         .route("/api/public-config", get(applications::public_config_handler))
         .route("/api/public/stats", get(public_stats_handler))
+        .route("/api/public/market", get(market::list_public_market))
+        .route("/api/public/market/:id/take", post(market::take_need))
         .route("/api/citizens", post(session_citizens_handler))
         .route("/health", get(health_handler))
         .route("/governance/mobilization", get(governance::get_mobilization))
@@ -432,6 +438,7 @@ async fn main() {
         )
         .route("/exchange/needs", post(exchange::create_need))
         .route("/exchange/needs", get(exchange::list_needs))
+        .route("/api/market/needs", post(market::create_need))
         .route("/exchange/board", get(exchange::list_board))
         .route("/exchange/listings", get(exchange::list_listings))
         .route("/exchange/listings/:id/buy", post(exchange::buy_listing))

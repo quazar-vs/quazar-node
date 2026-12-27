@@ -2858,3 +2858,88 @@ async fn citizen_card_keeps_both_resource_slots() {
         .execute(&pool)
         .await;
 }
+
+#[tokio::test]
+async fn portal_market_comment_need_and_token() {
+    ensure_test_auth_secrets();
+    let Some(pool) = postgres_pool().await else {
+        eprintln!("skip portal_market_comment_need_and_token: PostgreSQL unavailable");
+        return;
+    };
+    db::run_migrations(&pool).await.expect("migrations");
+    crate::market::ensure_seeded(&pool).await.expect("seed market");
+
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM market_tasks WHERE status = 'open' AND svod_code = 'comment'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert!(open >= 1, "Aya comment need must be on the market");
+
+    let n = uuid::Uuid::new_v4().simple().to_string();
+    let letters: String = n.chars().filter(|c| c.is_ascii_alphabetic()).take(6).collect();
+    let name = format!("mkt{letters}");
+    let cid = format!("mkt-cit-{n}");
+    let email = format!("{name}@example.org");
+    sqlx::query(
+        "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued, email, candidate_type, target_role) \
+         VALUES ($1, $2, '00', 'pending', 'Candidate', $3, FALSE, $4, 'citizenship', 'Citizen')",
+    )
+    .bind(&cid)
+    .bind(&name)
+    .bind(chrono::Utc::now().timestamp())
+    .bind(&email)
+    .execute(&pool)
+    .await
+    .expect("candidate");
+
+    let task_id: String = sqlx::query_scalar(
+        "SELECT id FROM market_tasks WHERE status = 'open' AND svod_code = 'comment' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("task");
+    let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut token = String::from("QZ");
+    for c in n.chars() {
+        let u = c.to_ascii_uppercase();
+        if alphabet.contains(u) {
+            token.push(u);
+            if token.len() == 8 {
+                break;
+            }
+        }
+    }
+    while token.len() < 8 {
+        token.push('A');
+    }
+    sqlx::query(
+        "INSERT INTO market_claims (id, task_id, citizen_id, email, token, status)
+         VALUES ($1,$2,$3,$4,$5,'open')",
+    )
+    .bind(format!("mclaim-{n}"))
+    .bind(&task_id)
+    .bind(&cid)
+    .bind(&email)
+    .bind(&token)
+    .execute(&pool)
+    .await
+    .expect("claim");
+
+    let text = format!("Осмысленный комментарий для Квазара, код {token}.");
+    let matched = crate::market::match_citizen_by_claim_token(&pool, text.as_str())
+        .await
+        .expect("token match");
+    assert_eq!(matched, cid);
+    assert_eq!(crate::market::extract_claim_token(&text).as_deref(), Some(token.as_str()));
+
+    let _ = sqlx::query("DELETE FROM market_claims WHERE citizen_id = $1")
+        .bind(&cid)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM citizens WHERE id = $1")
+        .bind(&cid)
+        .execute(&pool)
+        .await;
+}

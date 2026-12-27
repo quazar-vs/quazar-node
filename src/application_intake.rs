@@ -509,6 +509,9 @@ async fn match_candidate_for_comment(
     author_channel_id: &str,
     text: &str,
 ) -> Option<String> {
+    if let Some(id) = crate::market::match_citizen_by_claim_token(&state.db, text).await {
+        return Some(id);
+    }
     if let Some(id) = sqlx::query_scalar::<_, String>(
         "SELECT id FROM citizens WHERE role = 'Candidate' AND youtube_channel_id = $1 LIMIT 1",
     )
@@ -572,6 +575,22 @@ pub async fn process_youtube_usefulness(state: &Arc<AppState>) -> usize {
         let citizen_id = match_candidate_for_comment(state, author, text).await;
         if let Some(ref cid) = citizen_id {
             if useful {
+                if let Err(e) = crate::market::complete_claim_for_comment(
+                    state,
+                    cid,
+                    comment_id,
+                    text,
+                    item["videoId"].as_str(),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        citizen_id = %cid,
+                        comment_id = %comment_id,
+                        error = %e,
+                        "market claim complete failed"
+                    );
+                }
                 matched.push(cid.clone());
             }
         }

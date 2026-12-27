@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use axum::{
     extract::{ConnectInfo, State},
-    http::{HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
@@ -133,6 +133,7 @@ fn is_public_application_path(path: &str) -> bool {
         || path.starts_with("/api/mayor/status/")
         || path == "/api/mayor/node-started"
         || path == "/api/mayor/confirm"
+        || path.starts_with("/api/public/market/")
 }
 
 /// Other abuse-sensitive public endpoints — 20 req/min per IP.
@@ -141,6 +142,22 @@ fn is_public_abuse_path(path: &str) -> bool {
         || path == "/chat/admin/send"
         || path == "/api/search"
         || path == "/api/public/stats"
+        || path == "/api/public/market"
+}
+
+/// Cross-site writes: refuse when `Sec-Fetch-Site` is present and is not
+/// `same-origin` or `none`. A missing header is allowed (non-browser clients).
+pub fn allows_same_origin_write(headers: &HeaderMap) -> bool {
+    match headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => true,
+        Some("same-origin") | Some("none") => true,
+        Some(_) => false,
+    }
 }
 
 fn rate_limit_exceeded(path: &str, ip: &str) -> Response {
@@ -492,5 +509,33 @@ async fn resolve_role_and_status_for_citizen(
             (role, status)
         }
         None => (key_role, "active".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn write_allowed_without_sec_fetch_site() {
+        let headers = HeaderMap::new();
+        assert!(allows_same_origin_write(&headers));
+    }
+
+    #[test]
+    fn write_allowed_same_origin_or_none() {
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(allows_same_origin_write(&headers));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("none"));
+        assert!(allows_same_origin_write(&headers));
+    }
+
+    #[test]
+    fn write_refused_cross_site() {
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!allows_same_origin_write(&headers));
     }
 }

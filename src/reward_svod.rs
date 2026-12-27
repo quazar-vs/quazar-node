@@ -139,7 +139,7 @@ pub fn get_reward_with_rate(action: &str, units: u64, reward_per_unit: u64) -> u
     match action {
         ACTION_VIDEO_CREATE => units.saturating_mul(reward_per_unit),
         ACTION_VIDEO_VIEW => (units / VIDEO_VIEW_BATCH).saturating_mul(reward_per_unit),
-        _ => 0,
+        _ => units.saturating_mul(reward_per_unit),
     }
 }
 
@@ -152,7 +152,8 @@ pub async fn ensure_rewards_seeded(pool: &PgPool) -> Result<(), sqlx::Error> {
         INSERT INTO svod_rewards (action, unit, reward)
         VALUES
             ($1, $2, $3),
-            ($4, $5, $6)
+            ($4, $5, $6),
+            ('comment', '1 комментарий', 5)
         ON CONFLICT (action) DO NOTHING
         "#,
     )
@@ -665,5 +666,6 @@ mod tests {
     fn reward_with_custom_rate() {
         assert_eq!(get_reward_with_rate(ACTION_VIDEO_CREATE, 1, 75), 75);
         assert_eq!(get_reward_with_rate(ACTION_VIDEO_VIEW, 30, 5), 15);
+        assert_eq!(get_reward_with_rate("comment", 1, 5), 5);
     }
 }
