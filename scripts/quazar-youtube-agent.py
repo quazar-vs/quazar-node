@@ -16,6 +16,8 @@ Commands:
   --cmd channels-status
   --cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]
   --cmd channel-update --channel UC… [--text FOOTER]
+      (replace_footer: снимает прежний короткий блок связи и ставит полный;
+       повторный запуск не плодит блоки; title/keywords не меняет)
   --cmd pending-actions [--parent VIDEO_ID --handle asked-telegram]
   --cmd reply --parent <topLevelCommentId> --text "..."
   --cmd pending [--channel UC…] [--bootstrap]
@@ -98,9 +100,33 @@ LEGACY_CHANNEL_ID = "UCiKVQ7nwemLBAuEtOlr8rmw"
 # Channel given to Aiya (QuazarDigitalRepublic). Watched when the token can see it.
 DIGITAL_REPUBLIC_CHANNEL_ID = "UCTpUCMrMzeSMw50tGyEENlw"
 AYA_COMM_CHANNEL_URL = "https://www.youtube.com/@algonizm_aya"
-AYA_COMM_FOOTER = (
+AYA_COMM_FOOTER_MARK = "Связь с Квазаром (Айя):"
+AYA_COMM_PHRASE = "Общаться можно на YouTube, в Telegram и на сайте."
+# Previous two-line YouTube-only footer — strip on replace, never keep beside the new block.
+AYA_COMM_FOOTER_OLD = (
     "Канал для общения на YouTube: https://www.youtube.com/@algonizm_aya\n"
     "Это публичный канал Айи для общения."
+)
+AYA_COMM_FOOTER = (
+    "Связь с Квазаром (Айя):\n"
+    "Сайт (чат): https://quazar.website\n"
+    "Telegram-канал: https://t.me/quazar_republic\n"
+    "Telegram: @Aiya_Quazar · бот @Aiya_Quazar_Bot\n"
+    "YouTube: https://www.youtube.com/@algonizm_aya · "
+    "https://www.youtube.com/@QuazarDigitalRepublic\n"
+    "Почта: algonizmail@gmail.com\n"
+    "\n"
+    "Общаться можно на YouTube, в Telegram и на сайте."
+)
+_OLD_COMM_FOOTER_RE = re.compile(
+    r"(?:\n{1,2})?Канал для общения на YouTube:\s*"
+    r"https://www\.youtube\.com/@algonizm_aya\s*"
+    r"(?:\nЭто публичный канал Айи для общения\.)?",
+    re.IGNORECASE,
+)
+_NEW_COMM_FOOTER_RE = re.compile(
+    r"(?:\n{1,2})?Связь с Квазаром \(Айя\):[\s\S]*?"
+    r"Общаться можно на YouTube, в Telegram и на сайте\.",
 )
 ALGONISM_MAILBOXES = (
     "algonizmail@gmail.com",
@@ -3330,35 +3356,53 @@ def _channel_id_from_arg(raw: str) -> str:
 
 
 def _desc_already_has_block(desc: str, block: str) -> bool:
+    """True if the full contact footer is already present (not just @algonizm_aya)."""
     d = desc or ""
     b = (block or "").strip()
     if not b:
         return True
     if b in d:
         return True
-    mark = "youtube.com/@algonizm_aya"
-    return mark in b.lower() and mark in d.lower()
+    if AYA_COMM_FOOTER_MARK in b and AYA_COMM_FOOTER_MARK in d and AYA_COMM_PHRASE in d:
+        return True
+    return False
+
+
+def _strip_comm_footers(desc: str) -> str:
+    """Remove old YouTube-only footer and any existing full contact block."""
+    text = desc or ""
+    if AYA_COMM_FOOTER_OLD in text:
+        text = text.replace(AYA_COMM_FOOTER_OLD, "")
+    text = _OLD_COMM_FOOTER_RE.sub("", text)
+    text = _NEW_COMM_FOOTER_RE.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _replace_channel_footer(current: str, footer: str) -> str:
+    """Replace previous contact footer with `footer`. Idempotent; keeps main About text."""
+    foot = (footer or "").strip("\n")
+    body = _strip_comm_footers(current)
+    if not foot:
+        return body
+    if _desc_already_has_block(body, foot):
+        return body
+    if not body:
+        return foot
+    return body + "\n\n" + foot
 
 
 def _append_channel_description(current: str, footer: str) -> str:
-    cur = current or ""
-    foot = (footer or "").strip("\n")
-    if not foot or _desc_already_has_block(cur, foot):
-        return cur
-    if not cur.strip():
-        return foot
-    if cur.endswith("\n\n"):
-        return cur + foot
-    if cur.endswith("\n"):
-        return cur + "\n" + foot
-    return cur + "\n\n" + foot
+    """Back-compat alias: replace_footer, not blind append."""
+    return _replace_channel_footer(current, footer)
 
 
 def cmd_channel_update(channel: str, text: str = "") -> dict:
-    """Append to brandingSettings.channel.description; send full brandingSettings.
+    """Replace contact footer in brandingSettings.channel.description.
 
-    Does not change channel title. Reads one mine-token for the channel;
-    does not retarget or replace other OAuth slots.
+    Sends full brandingSettings from list. Does not change title or keywords.
+    Strips the previous short YouTube-only footer so re-runs do not duplicate.
+    Reads one mine-token for the channel; does not retarget other OAuth slots.
     """
     cid = _channel_id_from_arg(channel)
     footer = (text or "").strip() or AYA_COMM_FOOTER
@@ -3410,7 +3454,8 @@ def cmd_channel_update(channel: str, text: str = "") -> dict:
         channel_set = branding.setdefault("channel", {})
         keep_title = channel_set.get("title") or ((ch.get("snippet") or {}).get("title") or "")
         before = channel_set.get("description") or ((ch.get("snippet") or {}).get("description") or "")
-        after = _append_channel_description(before, footer)
+        core_before = _strip_comm_footers(before)
+        after = _replace_channel_footer(before, footer)
         unchanged = after == before
         upd_desc = None
         upd_title = None
@@ -3458,7 +3503,9 @@ def cmd_channel_update(channel: str, text: str = "") -> dict:
             cset = ((citems[0].get("brandingSettings") or {}).get("channel") or {}) if citems else {}
             listed_desc = cset.get("description") or ""
             listed_title = cset.get("title") or keep_title
-            listed_old = (before.strip() in listed_desc) if before.strip() else True
+            listed_old = (
+                (not core_before) or (core_before in listed_desc)
+            )
             listed_new = _desc_already_has_block(listed_desc, footer)
             listed_title_ok = (listed_title or "") == (keep_title or "")
             if listed_desc:
@@ -3470,7 +3517,7 @@ def cmd_channel_update(channel: str, text: str = "") -> dict:
             elif upd_desc:
                 now_desc = upd_desc
                 now_title = upd_title or keep_title
-                old_kept = (before.strip() in now_desc) if before.strip() else True
+                old_kept = (not core_before) or (core_before in (now_desc or ""))
                 new_present = _desc_already_has_block(now_desc, footer)
                 title_ok = (now_title or "") == (keep_title or "")
             if old_kept and new_present and title_ok:
@@ -3478,9 +3525,8 @@ def cmd_channel_update(channel: str, text: str = "") -> dict:
             time.sleep(1)
         if not (old_kept and new_present and title_ok):
             fallback = upd_desc or after
-            if _desc_already_has_block(fallback, footer) and (
-                not before.strip() or before.strip() in (fallback or "")
-            ):
+            core_ok = (not core_before) or (core_before in (fallback or ""))
+            if _desc_already_has_block(fallback, footer) and core_ok:
                 now_desc = fallback
                 now_title = upd_title or keep_title
                 old_kept = True
@@ -3490,9 +3536,14 @@ def cmd_channel_update(channel: str, text: str = "") -> dict:
         owner = resolved.get("owner_channel") if isinstance(resolved.get("owner_channel"), dict) else {}
         ch_name = owner.get("title") or keep_title or cid
         if unchanged:
-            reply = f"На канале {ch_name} строка про общение уже была — описание не меняла."
+            reply = (
+                f"На канале {ch_name} полный блок связи уже был — описание не меняла."
+            )
         elif ok:
-            reply = f"Дописала в описание канала {ch_name} ссылку на общение. Старый текст на месте."
+            reply = (
+                f"Заменила блок связи в описании канала {ch_name}. "
+                "Основной текст на месте."
+            )
         else:
             reply = (
                 f"Обновила канал {ch_name}, но проверка неполная: "
@@ -4079,8 +4130,9 @@ def format_reply(cmd: str, data: dict) -> str:
             "(YouTube + Telegram + почта; только добавляет, не забывает). "
             "Ролик: video-update --parent VIDEO_ID --text DESC [--handle TITLE] "
             "(все ключи; нет доступа — очередь pending-actions и просьба входа). "
-            "Канал: channel-update --channel UC… [--text FOOTER] — дописать в конец "
-            "brandingSettings.channel.description (полный brandingSettings, title не менять). "
+            "Канал: channel-update --channel UC… [--text FOOTER] — заменить прежний "
+            "короткий footer на полный блок связи (без дублей; полный brandingSettings, "
+            "title/keywords не менять). "
             f"YOUTUBE_CHANNEL_ID={configured_channel_id() or '(mine, когда канал будет)'}. "
             f"Ключи: {SVYAZNOY_HOME}."
         )
@@ -4094,7 +4146,7 @@ def main() -> int:
         "binary: quazar-youtube-agent. Канон: Секретарь → связной → внешнее. "
         "channels-status: реестр всех когда-либо данных каналов. "
         "video-update: доступ по всем ключам, иначе очередь pending-actions. "
-        "channel-update: дописать описание канала (полный brandingSettings).",
+        "channel-update: заменить footer связи в описании канала (полный brandingSettings).",
     )
     ap.add_argument("text", nargs="*")
     ap.add_argument(

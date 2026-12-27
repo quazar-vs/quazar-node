@@ -161,6 +161,7 @@ algonism-svyaznoy --cmd reply --parent <id> --text "…"
 algonism-svyaznoy --cmd scopes
 algonism-svyaznoy --cmd channels-status
 algonism-svyaznoy --cmd video-update --parent VIDEO_ID --text "…" [--handle TITLE]
+algonism-svyaznoy --cmd channel-update --channel UC… [--text FOOTER]
 algonism-svyaznoy --cmd pending-actions
 ```
 
@@ -173,6 +174,7 @@ algonism-svyaznoy --cmd pending-actions
 - `--cmd channels-status` обходит реестр **всеми** найденными `google_token*.json` (не `.bak`);
 - `lastAccess` / `boundTokenSlot` (имя файла ключа, не тело токена) запоминаются в `youtube[]`;
 - `--cmd video-update --parent VIDEO_ID --text DESC [--handle TITLE]`: `videos.list` → владелец канала → все ключи `mine=true`. Есть доступ — `videos.update` snippet (title+categoryId обязательны; categoryId с list). Нет — `error=auth_needed`, очередь `/var/lib/quazar/svyaznoy/pending-actions.json` (chmod 600, без дубля videoId) и просьба входа по-русски;
+- `--cmd channel-update --channel UC… [--text FOOTER]`: `channels.update part=brandingSettings` с полным brandingSettings из list; title/keywords не менять. Снимает прежний короткий footer («Канал для общения на YouTube…») и ставит полный блок связи (сайт, Telegram-канал, @Aiya_Quazar, бот, YouTube, почта). Повторный запуск не плодит блоки;
 - `channels-status` после успешного mine на канале с pending — исполняет video-update, `status=done`, запоминает доступ;
 - Секретарь зовёт это раз в `QUAZAR_CHANNELS_CHECK_SEC` (по умолчанию 1800 с), пишет `CHANNELS_ACCESS` в лог; в чат сайта — только если статус **ухудшился** (`ok` → `lost`). Новый youtube `ok` — повтор pending через связного. Новый pending `auth_needed` — `send_chat` + `telegram-send` в обсуждение `-1006016246666` один раз (`askedTelegram`).
 
