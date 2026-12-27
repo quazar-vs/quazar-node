@@ -8,6 +8,9 @@
 - `quazar-chat-send` читает ключ из `/var/lib/quazar/secrets/`
 - `hermes` в `docker-compose.yml` — только profile `hermes` (по умолчанию не стартует)
 - Модели чата → `/var/lib/quazar/config/chat-models.yaml`
+- nginx `GET /health` на `https://quazar.website/health` → **quazar-node :8080**, не Hermes :8642.
+  Иначе приложение видит 502 (Hermes не слушает). Канон: `deploy/nginx-health.conf`,
+  live `/etc/nginx/snippets/quazar-api-locations.conf`. Legacy probe: `/hermes/health`.
 
 ## Не удалено
 - `/root/.hermes` оставлен как бэкап (секреты, SOUL, старые скрипты)
