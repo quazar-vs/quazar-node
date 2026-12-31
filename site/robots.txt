@@ -24,6 +24,7 @@ Disallow: /offline
 Disallow: /candidacy
 Disallow: /initiative
 Disallow: /referendum
+Disallow: /law/
 Disallow: /algonism/
 
 User-agent: Yandex
@@ -52,6 +53,7 @@ Disallow: /offline
 Disallow: /candidacy
 Disallow: /initiative
 Disallow: /referendum
+Disallow: /law/
 Disallow: /algonism/
 Host: quazar.website
 

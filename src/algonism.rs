@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use axum::{
     extract::{Path as AxumPath, State},
+    http::header::{HeaderName, HeaderValue, CONTENT_TYPE},
     response::{IntoResponse, Json, Response},
 };
 use serde::Serialize;
@@ -758,14 +759,7 @@ pub async fn document_body_handler(
     };
 
     match text {
-        Some(body) if !body.trim().is_empty() => (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                "text/markdown; charset=utf-8",
-            )],
-            body,
-        )
-            .into_response(),
+        Some(body) if !body.trim().is_empty() => markdown_noindex(body),
         Some(_) => response::not_found(format!("Document empty: {id}")),
         None => response::not_found(format!("Document not found: {id}")),
     }
@@ -884,6 +878,20 @@ fn sanitize_law_filename(name: &str) -> Option<String> {
     Some(base.to_string())
 }
 
+fn markdown_noindex(body: String) -> Response {
+    (
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8")),
+            (
+                HeaderName::from_static("x-robots-tag"),
+                HeaderValue::from_static("noindex, nofollow"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 pub async fn law_handler(
     State(state): State<Arc<AppState>>,
     AxumPath(filename): AxumPath<String>,
@@ -896,14 +904,7 @@ pub async fn law_handler(
     if let Some(key) = filename_to_law_key(&safe) {
         if let Some(pkg) = state.dna.get_package().await {
             if let Some(text) = pkg.laws.get(key) {
-                return (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "text/markdown; charset=utf-8",
-                    )],
-                    text.clone(),
-                )
-                    .into_response();
+                return markdown_noindex(text.clone());
             }
         }
     }
@@ -916,14 +917,7 @@ pub async fn law_handler(
     };
 
     match fetch_url_text(&client, &url).await {
-        Ok(text) => (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                "text/markdown; charset=utf-8",
-            )],
-            text,
-        )
-            .into_response(),
+        Ok(text) => markdown_noindex(text),
         Err(e) => {
             tracing::warn!(file = %safe, error = %e, "law fetch failed");
             response::not_found(format!("Law file not found: {safe}"))
