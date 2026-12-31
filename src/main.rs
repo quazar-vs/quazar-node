@@ -68,6 +68,7 @@ mod reward_svod;
 mod vpn;
 mod shop;
 mod exchange_market;
+mod aiya_trade;
 mod market;
 mod svod;
 mod types;
@@ -299,6 +300,7 @@ async fn main() {
     });
 
     start_mayor_timeout_worker(state.clone());
+    crate::aiya_trade::start_confirm_timeout_worker(state.clone());
 
     let state_vpn = state.clone();
     tokio::spawn(async move {
@@ -346,6 +348,7 @@ async fn main() {
         .route("/api/public-config", get(applications::public_config_handler))
         .route("/api/public/stats", get(public_stats_handler))
         .route("/api/public/market", get(market::list_public_market))
+        .route("/exchange/aiya/explain", get(crate::aiya_trade::explain_handler))
         .route("/api/public/market/:id/take", post(market::take_need))
         .route("/api/citizens", post(session_citizens_handler))
         .route("/health", get(health_handler))
@@ -448,6 +451,15 @@ async fn main() {
         .route("/exchange/board", get(exchange::list_board))
         .route("/exchange/listings", get(exchange::list_listings))
         .route("/exchange/listings/:id/buy", post(exchange::buy_listing))
+        .route("/exchange/trades", get(crate::aiya_trade::list_trades_handler))
+        .route(
+            "/exchange/trades/:id",
+            get(crate::aiya_trade::get_trade_handler),
+        )
+        .route(
+            "/exchange/trades/:id/signal",
+            post(crate::aiya_trade::signal_handler),
+        )
         .route(
             "/exchange/listings/:id/extend",
             post(exchange::extend_listing),

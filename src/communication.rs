@@ -78,6 +78,17 @@ pub async fn set_channel(pool: &PgPool, citizen_id: &str, channel: Channel, cont
     .await;
 }
 
+/// Contact on the last channel (chat id, email, comment id).
+pub async fn last_contact(pool: &PgPool, citizen_id: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT contact FROM citizen_channels WHERE citizen_id = $1")
+        .bind(citizen_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
 /// The citizen's last active channel.
 pub async fn last_channel(pool: &PgPool, citizen_id: &str) -> Option<Channel> {
     sqlx::query_scalar::<_, String>("SELECT last_channel FROM citizen_channels WHERE citizen_id = $1")

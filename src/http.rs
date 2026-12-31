@@ -155,6 +155,7 @@ fn is_public_abuse_path(path: &str) -> bool {
         || path == "/api/search"
         || path == "/api/public/stats"
         || path == "/api/public/market"
+        || path == "/exchange/aiya/explain"
 }
 
 /// Cross-site writes: refuse when `Sec-Fetch-Site` is present and is not

@@ -256,6 +256,11 @@ pub enum QuazarEventType {
     ExperienceRecorded,
     /// Every public reaction of Айя (chat, mail, YouTube, Telegram, …).
     AiyaReaction,
+    /// Айя спросила гражданина подтвердить сделку.
+    ExchangeCitizenAsked,
+    ExchangeCitizenConfirmed,
+    ExchangeCitizenCancelled,
+    ExchangeConfirmTimedOut,
 }
 
 impl std::fmt::Display for QuazarEventType {
@@ -345,6 +350,10 @@ impl QuazarEventType {
             "KnowledgeLearned" => Ok(QuazarEventType::KnowledgeLearned),
             "ExperienceRecorded" => Ok(QuazarEventType::ExperienceRecorded),
             "AiyaReaction" => Ok(QuazarEventType::AiyaReaction),
+            "ExchangeCitizenAsked" => Ok(QuazarEventType::ExchangeCitizenAsked),
+            "ExchangeCitizenConfirmed" => Ok(QuazarEventType::ExchangeCitizenConfirmed),
+            "ExchangeCitizenCancelled" => Ok(QuazarEventType::ExchangeCitizenCancelled),
+            "ExchangeConfirmTimedOut" => Ok(QuazarEventType::ExchangeConfirmTimedOut),
             _ => Err(format!("Unknown event type: {}", s)),
         }
     }
@@ -373,6 +382,7 @@ impl QuazarEventType {
             "SvodServiceCreated","SvodServiceUpdated","SvodServiceDeactivated",
             "LawyerAction",
             "KnowledgeLearned","ExperienceRecorded","AiyaReaction",
+            "ExchangeCitizenAsked","ExchangeCitizenConfirmed","ExchangeCitizenCancelled","ExchangeConfirmTimedOut",
         ]
     }
 }

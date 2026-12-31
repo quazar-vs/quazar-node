@@ -1611,6 +1611,37 @@ def wants_mail(text: str) -> bool:
     return any(k in low for k in keys)
 
 
+def wants_exchange_through_aiya(text: str) -> bool:
+    """Citizen asks how the exchange works — Aiya asked, citizen confirmed."""
+    low = (text or "").lower().replace("ё", "е")
+    keys = (
+        "биржа", "как бирж", "лот государств", "через айю",
+        "подтвердить сделк", "обмен квази", "как торгов",
+        "обратный лот", "санкци",
+    )
+    return any(k in low for k in keys)
+
+
+def exchange_through_aiya_reply() -> str:
+    st, data = http_json(
+        f"{CHAT_BASE.rstrip('/')}/exchange/aiya/explain",
+        method="GET",
+        timeout=8,
+    )
+    if st == 200 and isinstance(data, dict):
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        voice = (payload.get("voiceover_60s") or "").strip()
+        if voice:
+            return voice
+    return (
+        "Биржа Квазара идёт через Айю, не напрямую между гражданами. "
+        "A выставил лот — Айя выставила обратный лот государства — B принял. "
+        "Принятие не есть подтверждение. Айя спрашивает — гражданин подтверждает. "
+        "После двух подтверждений Айя санкционирует; реестр фиксирует импульс. "
+        "Балансы КВАЗИ только в реестре."
+    )
+
+
 def wants_lawyer(text: str) -> bool:
     """Legal question → Lawyer agent (cite / boundary / drift)."""
     low = (text or "").lower().replace("ё", "е")
@@ -3025,6 +3056,19 @@ def process_once(st: dict, chat_key: str, or_key: str, models: list[str]) -> Non
             if qd is not None:
                 qd.mark_introduced("chat", peer_id, display_name=author, meta={"lastMessageId": mid})
             log(f"ANSWERED {mid[:8]} via={rx_code}")
+        else:
+            log("SEND_FAIL")
+        return
+
+    if wants_exchange_through_aiya(content):
+        reply = exchange_through_aiya_reply()
+        log("LOCAL_REFLEX RX_EXCHANGE_THROUGH_AIYA")
+        if send_chat(reply):
+            answered.add(mid)
+            st["answered_ids"] = list(answered)
+            st["last_id"] = mid
+            save_state(st)
+            log(f"ANSWERED {mid[:8]} via=RX_EXCHANGE_THROUGH_AIYA")
         else:
             log("SEND_FAIL")
         return

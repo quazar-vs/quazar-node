@@ -633,6 +633,15 @@ impl EventValidator {
                 Self::require_str(data, "action")?;
                 Ok(())
             }
+            QuazarEventType::ExchangeCitizenAsked
+            | QuazarEventType::ExchangeCitizenConfirmed
+            | QuazarEventType::ExchangeCitizenCancelled
+            | QuazarEventType::ExchangeConfirmTimedOut => {
+                Self::require_str(data, "trade_id")?;
+                Self::require_str(data, "lot_id")?;
+                Self::require_str(data, "state")?;
+                Ok(())
+            }
         }
     }
 

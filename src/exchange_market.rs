@@ -679,6 +679,17 @@ pub async fn buy_republic_lot(
     .await
     .map_err(|e| ExchangeError::DatabaseError(e.to_string()))?;
 
+    let (nonce_a, expires_at) = crate::aiya_trade::open_after_b_accepted(
+        &mut tx,
+        &deal_b,
+        &lid,
+        &offer_deal_id,
+        &item_code,
+        &original_seller,
+        &buyer_id,
+    )
+    .await?;
+
     tx.commit()
         .await
         .map_err(|e| ExchangeError::DatabaseError(e.to_string()))?;
@@ -701,23 +712,30 @@ pub async fn buy_republic_lot(
             "escrow_amount": debit,
             "deal_role": "buy_b",
             "pending_sb": true,
+            "ask_a": true,
         }),
     )
     .await?;
 
+    crate::aiya_trade::emit_ask_a(state, &deal_b, &lid, &original_seller, &nonce_a).await;
+
     Ok(Json(ApiResponse::success(json!({
         "deal_id": deal_b,
+        "trade_id": deal_b,
         "paired_deal_id": offer_deal_id,
         "listing_id": lid,
         "security_task_id": task_id,
         "status": "escrowed",
+        "state": "aiya_asked_a",
         "deal_role": "buy_b",
         "item_code": item_code,
         "quantity": qty,
         "unit_buyer_price": unit_buyer,
         "escrow_amount": debit,
         "pending_sb": true,
-        "note": "После СБ предмет со склада республики → ваш инвентарь; продавцу выплатят −10%.",
+        "expires_at": expires_at,
+        "principle": "Айя спросила — гражданин подтвердил",
+        "note": "Принятие лота — не подтверждение. Айя запросила A. После confirm A и confirm B Айя санкционирует. ±10% канон.",
     }))))
 }
 
@@ -770,6 +788,7 @@ pub async fn confirm_buy_b(
             "buy_b status is {dstatus}"
         )));
     }
+    crate::aiya_trade::assert_ready_for_sanction(tx, deal_id).await?;
     let item_code = item_code_opt.ok_or_else(|| {
         ExchangeError::BadRequest("buy_b missing item_code".into())
     })?;
@@ -861,11 +880,13 @@ pub async fn confirm_buy_b(
         .map_err(|e| ExchangeError::DatabaseError(e.to_string()))?;
     }
 
+    crate::aiya_trade::mark_sanctioned(tx, &did).await?;
     let _ = state;
     Ok(json!({
         "deal_id": did,
         "deal_role": "buy_b",
         "status": "completed",
+        "state": "sanctioned",
         "item_code": item_code,
         "quantity": qty,
         "buyer_id": buyer_id,

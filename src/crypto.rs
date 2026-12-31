@@ -65,6 +65,14 @@ pub fn sign_event_hash_ed25519(
     ))
 }
 
+pub fn verify_ed25519_message(
+    public_key_hex: &str,
+    message: &str,
+    signature: &str,
+) -> Result<(), ValidationError> {
+    verify_ed25519(public_key_hex, message, signature)
+}
+
 fn verify_ed25519(public_key_hex: &str, event_hash: &str, signature: &str) -> Result<(), ValidationError> {
     let Some(sig_hex) = signature.strip_prefix(ED25519_SIG_PREFIX) else {
         return Err(ValidationError::DataValidationFailed(
