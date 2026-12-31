@@ -786,15 +786,7 @@ async fn insert_cross_channel_message(
     })
 }
 
-pub async fn events_handler(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<EventsQuery>,
-) -> Response {
-    if !validate_events_access(&state, &params.channel_id, &params.token).await {
-        return response::unauthorized("Invalid channel credentials");
-    }
-
-    let channel_id = params.channel_id.clone();
+pub async fn frontend_sse_response(state: Arc<AppState>, channel_id: String) -> Response {
     let rx = state.channel_hub.frontend_subscribe(&channel_id).await;
 
     let welcome = build_frontend_event(
@@ -839,6 +831,17 @@ pub async fn events_handler(
     Sse::new(sse_stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+pub async fn events_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<EventsQuery>,
+) -> Response {
+    if !validate_events_access(&state, &params.channel_id, &params.token).await {
+        return response::unauthorized("Invalid channel credentials");
+    }
+
+    frontend_sse_response(state, params.channel_id).await
 }
 
 pub async fn ws_handler(

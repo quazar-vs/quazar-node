@@ -141,9 +141,11 @@ fn is_public_application_path(path: &str) -> bool {
         || path.starts_with("/api/public/market/")
 }
 
-/// Portal chat poll + send — 60 req/min per IP (UI polls ~every 8s).
+/// Portal chat history + send + SSE open — 60 req/min per IP.
 fn is_public_chat_path(path: &str) -> bool {
-    path == "/api/chat/candidate/messages" || path == "/api/chat/candidate/send"
+    path == "/api/chat/candidate/messages"
+        || path == "/api/chat/candidate/send"
+        || path == "/api/chat/candidate/events"
 }
 
 /// Other abuse-sensitive public endpoints — 20 req/min per IP.
@@ -555,8 +557,10 @@ mod tests {
     fn chat_poll_is_not_on_application_limiter() {
         assert!(is_public_chat_path("/api/chat/candidate/messages"));
         assert!(is_public_chat_path("/api/chat/candidate/send"));
+        assert!(is_public_chat_path("/api/chat/candidate/events"));
         assert!(!is_public_application_path("/api/chat/candidate/messages"));
         assert!(!is_public_application_path("/api/chat/candidate/send"));
+        assert!(!is_public_application_path("/api/chat/candidate/events"));
         assert!(is_public_application_path("/api/my-applications"));
     }
 }

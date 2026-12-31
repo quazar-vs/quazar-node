@@ -6,12 +6,13 @@
 //! Open to guest (verified email), candidate (application), and citizen (real passport holder).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -35,6 +36,65 @@ use crate::AppState;
 
 const CANDIDATE_CHAT_FORBIDDEN: &str =
     "Сначала подтвердите email через вход на сайте, затем повторите запрос";
+const SSE_TICKET_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct SseTicket {
+    email: String,
+    expires_at: Instant,
+}
+
+static SSE_TICKETS: LazyLock<Mutex<HashMap<String, SseTicket>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn purge_sse_tickets(map: &mut HashMap<String, SseTicket>) {
+    let now = Instant::now();
+    map.retain(|_, t| t.expires_at > now);
+}
+
+fn issue_chat_sse_ticket(email: &str) -> String {
+    let email = normalize_email(email);
+    let ticket = Uuid::new_v4().to_string();
+    let mut map = SSE_TICKETS.lock().expect("sse tickets lock");
+    purge_sse_tickets(&mut map);
+    map.insert(
+        ticket.clone(),
+        SseTicket {
+            email,
+            expires_at: Instant::now() + SSE_TICKET_TTL,
+        },
+    );
+    ticket
+}
+
+fn sse_ticket_valid(ticket: &str) -> bool {
+    let ticket = ticket.trim();
+    if ticket.is_empty() {
+        return false;
+    }
+    let mut map = SSE_TICKETS.lock().expect("sse tickets lock");
+    purge_sse_tickets(&mut map);
+    let Some(t) = map.get(ticket) else {
+        return false;
+    };
+    peek_recent_email_verification(&t.email)
+}
+
+fn refresh_sse_tickets_for_email(email: &str) {
+    let email = normalize_email(email);
+    let mut map = SSE_TICKETS.lock().expect("sse tickets lock");
+    purge_sse_tickets(&mut map);
+    let until = Instant::now() + SSE_TICKET_TTL;
+    for t in map.values_mut() {
+        if t.email == email {
+            t.expires_at = until;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CandidateEventsQuery {
+    pub ticket: String,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CandidateChatAuthBody {
@@ -567,6 +627,7 @@ pub async fn candidate_list_messages_handler(
                 "chat_role": identity.chat_role.as_str(),
                 "status_label": identity.chat_role.status_label(),
                 "expires_in_secs": expires_in_secs,
+                "sse_ticket": issue_chat_sse_ticket(&email),
             })))
             .into_response(),
             Err(e) => e.into_api_response(),
@@ -618,6 +679,7 @@ pub async fn candidate_send_message_handler(
     let Some(expires_in_secs) = refresh_recent_email_verification(&email) else {
         return response::forbidden(CANDIDATE_CHAT_FORBIDDEN);
     };
+    refresh_sse_tickets_for_email(&email);
 
     tracing::info!(
         email = %email,
@@ -641,4 +703,36 @@ pub async fn candidate_send_message_handler(
         })),
     )
         .into_response()
+}
+
+/// GET /api/chat/candidate/events — SSE push for a verified-email session (no poll).
+pub async fn candidate_events_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CandidateEventsQuery>,
+) -> Response {
+    if !sse_ticket_valid(&query.ticket) {
+        return response::unauthorized("Сессия чата истекла — войдите снова");
+    }
+    crate::channel::frontend_sse_response(state, crate::channel::configured_channel_id()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        issue_chat_sse_ticket, refresh_sse_tickets_for_email, sse_ticket_valid, SSE_TICKETS,
+    };
+    use crate::register_verify::mark_email_recently_verified;
+
+    #[test]
+    fn sse_ticket_requires_verified_email() {
+        SSE_TICKETS.lock().expect("lock").clear();
+        let ticket = issue_chat_sse_ticket("guest@example.com");
+        assert!(!sse_ticket_valid(&ticket));
+        mark_email_recently_verified("guest@example.com");
+        let ticket = issue_chat_sse_ticket("guest@example.com");
+        assert!(sse_ticket_valid(&ticket));
+        refresh_sse_tickets_for_email("guest@example.com");
+        assert!(sse_ticket_valid(&ticket));
+        assert!(!sse_ticket_valid("not-a-ticket"));
+    }
 }

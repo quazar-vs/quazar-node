@@ -104,7 +104,9 @@ use channel::{
     connect_handler, cross_channel_handler, disconnect_handler, events_handler, health_handler,
     post_message_handler, status_handler, ws_handler, ChannelHub,
 };
-use candidate_chat::{candidate_list_messages_handler, candidate_send_message_handler};
+use candidate_chat::{
+    candidate_events_handler, candidate_list_messages_handler, candidate_send_message_handler,
+};
 use chat::{
     admin_send_message_handler, background_chat_archive, gossip_chat_message_handler,
     list_history_handler, list_messages_handler, get_session_handler, search_db_handler,
@@ -393,6 +395,10 @@ async fn main() {
         .route(
             "/api/chat/candidate/send",
             post(candidate_send_message_handler),
+        )
+        .route(
+            "/api/chat/candidate/events",
+            get(candidate_events_handler),
         )
         .route("/chat/admin/send", post(admin_send_message_handler))
         // Public abuse limits: register/apply 5/min, auth/application 10/min,

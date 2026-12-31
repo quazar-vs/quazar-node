@@ -4168,7 +4168,8 @@ body.modal-open { overflow: hidden; }
       var CHAT_CHANNEL_ID = 'quazar_chat';
       var CHAT_UI_TTL_MS = 15 * 60 * 1000;
       var CHAT_UI_SWEEP_MS = 60 * 1000;
-      var CHAT_CANDIDATE_POLL_MS = 8000;
+      var chatSseTicket = null;
+      var chatSseReconnecting = false;
       var chatApiKeyInput = document.getElementById('chatApiKey');
       var chatConnectBtn = document.getElementById('chatConnectBtn');
       var chatDisconnectBtn = document.getElementById('chatDisconnectBtn');
@@ -4188,7 +4189,6 @@ body.modal-open { overflow: hidden; }
       var chatInput = document.getElementById('chatInput');
       var chatSendBtn = document.getElementById('chatSendBtn');
       var chatEventSource = null;
-      var chatCandidatePollTimer = null;
       var chatMessageIds = new Set();
       var chatMessageTimers = new Map();
       var chatApiKey = null;
@@ -4406,15 +4406,9 @@ body.modal-open { overflow: hidden; }
         });
       }
 
-      function stopChatCandidatePoll() {
-        if (chatCandidatePollTimer) {
-          clearInterval(chatCandidatePollTimer);
-          chatCandidatePollTimer = null;
-        }
-      }
-
       function stopChatSse() {
         if (chatEventSource) {
+          chatEventSource.onerror = null;
           chatEventSource.close();
           chatEventSource = null;
         }
@@ -4553,6 +4547,7 @@ body.modal-open { overflow: hidden; }
             // list does not refresh TTL; keep client expiry in sync if server reports remaining
             refreshChatVerifiedExpires(payload.expires_in_secs);
           }
+          if (payload.sse_ticket) chatSseTicket = payload.sse_ticket;
           if (!quiet) {
             chatMessages.innerHTML = '';
             chatMessageIds.clear();
@@ -4564,14 +4559,11 @@ body.modal-open { overflow: hidden; }
         });
       }
 
-      function connectChatSse() {
+      function bindChatSse(url, liveLabel) {
         stopChatSse();
-        var base = QUAZAR_API_BASE.replace(/\/$/, '');
-        var url = base + '/api/channel/events?channelId=' + encodeURIComponent(CHAT_CHANNEL_ID) +
-          '&token=' + encodeURIComponent(chatApiKey);
         chatEventSource = new EventSource(url);
         chatEventSource.addEventListener('open', function () {
-          setChatStatus('live', 'Live-подключение активно');
+          setChatStatus('live', liveLabel || 'Live-подключение активно');
         });
         chatEventSource.addEventListener('message', function (event) {
           try {
@@ -4584,20 +4576,48 @@ body.modal-open { overflow: hidden; }
           } catch (e) { /* ignore */ }
         });
         chatEventSource.onerror = function () {
-          setChatStatus('error', 'SSE отключено, переподключение...');
+          if (!chatEventSource) return;
+          if (chatEventSource.readyState === EventSource.CLOSED && chatMode === 'email') {
+            reconnectCandidateSse();
+            return;
+          }
+          setChatStatus('error', 'Связь оборвалась, переподключение...');
         };
       }
 
-      function startChatCandidatePoll() {
-        stopChatCandidatePoll();
-        chatCandidatePollTimer = setInterval(function () {
-          if (chatMode !== 'email') return;
-          loadChatHistoryCandidate({ quiet: true }).catch(function (err) {
+      function connectChatSse() {
+        var base = QUAZAR_API_BASE.replace(/\/$/, '');
+        var url = base + '/api/channel/events?channelId=' + encodeURIComponent(CHAT_CHANNEL_ID) +
+          '&token=' + encodeURIComponent(chatApiKey);
+        bindChatSse(url, 'Live-подключение активно');
+      }
+
+      function connectCandidateSse() {
+        if (!chatSseTicket) return;
+        var base = QUAZAR_API_BASE.replace(/\/$/, '');
+        var url = base + '/api/chat/candidate/events?ticket=' + encodeURIComponent(chatSseTicket);
+        bindChatSse(url, 'Айя · ' + chatRoleLabel(emailChatRole));
+      }
+
+      function reconnectCandidateSse() {
+        if (chatMode !== 'email' || chatSseReconnecting) return;
+        chatSseReconnecting = true;
+        setChatStatus('error', 'Связь оборвалась, переподключение...');
+        loadChatHistoryCandidate({ quiet: true })
+          .then(function () {
+            chatSseReconnecting = false;
+            connectCandidateSse();
+          })
+          .catch(function (err) {
+            chatSseReconnecting = false;
             if (err && err.status === 403) {
               handleCandidateSessionExpired(err);
+              return;
             }
+            setTimeout(function () {
+              if (chatMode === 'email') reconnectCandidateSse();
+            }, 3000);
           });
-        }, CHAT_CANDIDATE_POLL_MS);
       }
 
       function handleCandidateSessionExpired(err) {
@@ -4633,7 +4653,7 @@ body.modal-open { overflow: hidden; }
         loadChatHistoryCandidate()
           .then(function () {
             setChatStatus('live', 'Айя · ' + chatRoleLabel(emailChatRole));
-            startChatCandidatePoll();
+            connectCandidateSse();
             updateChatAuthPanels();
           })
           .catch(function (err) {
@@ -4643,7 +4663,6 @@ body.modal-open { overflow: hidden; }
             }
             if (isChatRateLimitError(err)) {
               setChatStatus('error', chatErrorText(err));
-              startChatCandidatePoll();
               updateChatAuthPanels();
               return;
             }
@@ -4659,7 +4678,7 @@ body.modal-open { overflow: hidden; }
           setChatStatus('error', 'Укажите API-ключ');
           return;
         }
-        stopChatCandidatePoll();
+        stopChatSse();
         chatMode = 'apikey';
         chatApiKey = key;
         sessionStorage.setItem(CHAT_KEY_STORAGE, key);
@@ -4678,7 +4697,8 @@ body.modal-open { overflow: hidden; }
 
       function disconnectChat() {
         stopChatSse();
-        stopChatCandidatePoll();
+        chatSseReconnecting = false;
+        chatSseTicket = null;
         chatMessageTimers.forEach(function (timerId) { clearTimeout(timerId); });
         chatMessageTimers.clear();
         chatApiKey = null;
