@@ -108,9 +108,9 @@ use candidate_chat::{
     candidate_events_handler, candidate_list_messages_handler, candidate_send_message_handler,
 };
 use chat::{
-    admin_send_message_handler, background_chat_archive, gossip_chat_message_handler,
-    list_history_handler, list_messages_handler, get_session_handler, search_db_handler,
-    search_messages_handler, send_message_handler,
+    admin_send_message_handler, background_chat_archive, dialogue_turn_handler,
+    gossip_chat_message_handler, list_history_handler, list_messages_handler, get_session_handler,
+    search_db_handler, search_messages_handler, send_message_handler,
 };
 use initiative::{
     get_initiative_handler, list_initiatives_handler, propose_handler as propose_initiative_handler,
@@ -645,6 +645,7 @@ async fn main() {
         .route("/chat/messages", get(list_messages_handler))
         .route("/chat/search", get(search_messages_handler))
         .route("/chat/send", post(send_message_handler))
+        .route("/chat/dialogue/turn", post(dialogue_turn_handler))
         .route("/hermes/event-types", get(hermes_log::list_event_types_handler))
         .route("/hermes/event", post(hermes_log::log_event_handler))
         .route("/chat/session", get(get_session_handler))

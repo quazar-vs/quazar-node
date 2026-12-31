@@ -2121,7 +2121,24 @@ def process_youtube_events(
             f"YOUTUBE_SECRETARY_REPLY ok={ok} first_intro={first_intro} "
             f"parent={str(parent)[:18]}"
         )
+        yt_thread = (item.get("authorChannelId") or "").strip() or cid
+        incoming_text = (item.get("text") or "").strip()
+        if incoming_text:
+            register_dialogue_turn(
+                "youtube",
+                yt_thread,
+                yt_thread,
+                str(item.get("author") or "зритель"),
+                incoming_text,
+            )
         if ok:
+            register_dialogue_turn(
+                "youtube",
+                yt_thread,
+                "system_bot",
+                "Айя",
+                draft,
+            )
             register_aiya_reaction(
                 "youtube",
                 "reply",
@@ -2342,6 +2359,15 @@ def process_mail_events(st: dict, chat_key: str) -> None:
             log(f"MAIL_SKIP_OTP {mbox} {mid[:24]}")
             continue
         log(f"MAIL_EVENT {mbox} {mid[:24]} {subj[:80]}")
+        mail_body = (snip or subj).strip()
+        if mail_body:
+            register_dialogue_turn(
+                "email",
+                str(frm),
+                str(frm),
+                str(frm),
+                f"Тема: {subj}\n{mail_body}" if snip else f"Тема: {subj}",
+            )
         low = f"{subj} {snip}".lower()
         if "заявка" in low and "граждан" in low:
             http_json(
@@ -2473,7 +2499,22 @@ def handle_telegram_items(
             f"TELEGRAM_SECRETARY_REPLY ok={ok} first_intro={first_intro} "
             f"tier={peer.get('tier')} chat={chat_id} parent={message_id}"
         )
+        if text:
+            register_dialogue_turn(
+                "telegram",
+                chat_id or from_id or uid,
+                from_id or author or "peer",
+                author or "собеседник",
+                text,
+            )
         if ok:
+            register_dialogue_turn(
+                "telegram",
+                chat_id or from_id or uid,
+                "system_bot",
+                "Айя",
+                draft,
+            )
             register_aiya_reaction(
                 "telegram",
                 "reply",
@@ -2771,6 +2812,41 @@ def generate_reply(or_key: str, models: list[str], history: list[dict], user_tex
             continue
         log(f"LLM_FAIL {model} {st}:{str(data)[:160]}")
     return ""
+
+
+def register_dialogue_turn(
+    channel: str,
+    thread_id: str,
+    speaker_id: str,
+    speaker_name: str,
+    content: str,
+) -> None:
+    """Store one off-site turn so idle dialogues archive after 15 minutes."""
+    key = os.environ.get("QUAZAR_API_KEY") or (read_key(KEY_FILE) if KEY_FILE.exists() else "")
+    if not key:
+        log("DIALOGUE_TURN skip: no API key")
+        return
+    thread = str(thread_id or "").strip()
+    text = (content or "").strip()
+    if not thread or not text:
+        return
+    st, data = http_json(
+        f"{CHAT_BASE}/chat/dialogue/turn",
+        method="POST",
+        body={
+            "channel": channel,
+            "thread_id": thread,
+            "speaker_id": speaker_id or "",
+            "speaker_name": speaker_name or "",
+            "content": text[:2000],
+        },
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=20,
+    )
+    ok = st in (200, 201) or (
+        isinstance(data, dict) and data.get("status") in ("success", "ok", 200, 201)
+    )
+    log(f"DIALOGUE_TURN {channel}/{thread[:24]} st={st} ok={ok}")
 
 
 def register_aiya_reaction(channel: str, action: str, text: str, extra: dict | None = None) -> None:

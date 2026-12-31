@@ -1584,12 +1584,16 @@ async fn apply_chat_history_added(
     .await
     .map_err(|e| format!("ChatHistoryAdded archive insert failed: {}", e))?;
 
-    // Shared room archive: clear the entire live feed (not only event.session_id).
+    // Room archive: wipe only the public room feed, never off-site dlg: threads.
     if user_id == crate::chat::ROOM_OWNER_ID {
-        sqlx::query("DELETE FROM chat_messages")
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| format!("ChatHistoryAdded room message cleanup failed: {}", e))?;
+        sqlx::query(
+            "DELETE FROM chat_messages
+             WHERE session_id IN (SELECT id FROM chat_sessions WHERE user_id = $1)",
+        )
+        .bind(crate::chat::ROOM_OWNER_ID)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| format!("ChatHistoryAdded room message cleanup failed: {}", e))?;
         sqlx::query(
             "UPDATE chat_sessions SET is_active = FALSE
              WHERE is_active = TRUE AND user_id = $1",
@@ -1604,6 +1608,11 @@ async fn apply_chat_history_added(
             .execute(&mut **tx)
             .await
             .map_err(|e| format!("ChatHistoryAdded message cleanup failed: {}", e))?;
+        sqlx::query("UPDATE chat_sessions SET is_active = FALSE WHERE id = $1")
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| format!("ChatHistoryAdded session close failed: {}", e))?;
     }
 
     tracing::info!(

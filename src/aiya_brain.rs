@@ -314,6 +314,35 @@ pub async fn answer_pending_items(
                         out.answer.clone(),
                         serde_json::json!({ "comment_id": cid }),
                     );
+                    let thread = item["authorChannelId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(cid);
+                    let author = item["author"].as_str().unwrap_or("зритель");
+                    if let Err(e) = crate::chat::record_dialogue_turn(
+                        state,
+                        "youtube",
+                        thread,
+                        thread,
+                        author,
+                        text,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "youtube inbound dialogue not recorded");
+                    }
+                    if let Err(e) = crate::chat::record_dialogue_turn(
+                        state,
+                        "youtube",
+                        thread,
+                        crate::chat::SYSTEM_BOT_ID,
+                        "Айя",
+                        &out.answer,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "youtube reply dialogue not recorded");
+                    }
                 }
                 // Learn the outcome of the external action (experience memory).
                 let _ = record_experience(
@@ -423,6 +452,35 @@ pub async fn answer_mail_items(
                         out.answer.clone(),
                         serde_json::json!({ "target": addr, "subject": subject }),
                     );
+                    let inbound = if body.trim().is_empty() {
+                        format!("Тема: {subject}")
+                    } else {
+                        format!("Тема: {subject}\n{body}")
+                    };
+                    if let Err(e) = crate::chat::record_dialogue_turn(
+                        state,
+                        "email",
+                        &addr,
+                        &addr,
+                        from,
+                        &inbound,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "email inbound dialogue not recorded");
+                    }
+                    if let Err(e) = crate::chat::record_dialogue_turn(
+                        state,
+                        "email",
+                        &addr,
+                        crate::chat::SYSTEM_BOT_ID,
+                        "Айя",
+                        &out.answer,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "email reply dialogue not recorded");
+                    }
                 }
                 let _ = record_experience(
                     state,

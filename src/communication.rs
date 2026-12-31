@@ -131,6 +131,18 @@ pub async fn notify_citizen(
                 message.to_string(),
                 json!({ "citizen_id": citizen_id, "target": email }),
             );
+            if let Err(e) = crate::chat::record_dialogue_turn(
+                state,
+                "email",
+                &email,
+                crate::chat::SYSTEM_BOT_ID,
+                "Айя",
+                message,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "email dialogue turn not recorded");
+            }
             Ok("email")
         }
         Channel::YouTube => {
@@ -145,6 +157,18 @@ pub async fn notify_citizen(
                 message.to_string(),
                 json!({ "citizen_id": citizen_id, "comment_id": comment_id }),
             );
+            if let Err(e) = crate::chat::record_dialogue_turn(
+                state,
+                "youtube",
+                comment_id,
+                crate::chat::SYSTEM_BOT_ID,
+                "Айя",
+                message,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "youtube dialogue turn not recorded");
+            }
             Ok("youtube")
         }
         Channel::Telegram => {
@@ -174,6 +198,18 @@ pub async fn notify_citizen(
                 message.to_string(),
                 json!({ "citizen_id": citizen_id, "chat_id": chat_id }),
             );
+            if let Err(e) = crate::chat::record_dialogue_turn(
+                state,
+                "telegram",
+                chat_id,
+                crate::chat::SYSTEM_BOT_ID,
+                "Айя",
+                message,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "telegram dialogue turn not recorded");
+            }
             Ok("telegram")
         }
     }
@@ -189,6 +225,23 @@ pub async fn respond_to_citizen(
     reply_target: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     set_channel(&state.db, citizen_id, channel, reply_target).await;
+    if channel != Channel::Chat {
+        let thread = reply_target
+            .filter(|s| !s.is_empty())
+            .unwrap_or(citizen_id);
+        if let Err(e) = crate::chat::record_dialogue_turn(
+            state,
+            channel.as_str(),
+            thread,
+            citizen_id,
+            citizen_id,
+            incoming,
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "inbound dialogue turn not recorded");
+        }
+    }
     let out = crate::aiya_brain::answer(state, incoming).await?;
     let used = notify_citizen(state, citizen_id, &out.answer, channel, reply_target).await?;
     let _ = crate::aiya_brain::record_experience(

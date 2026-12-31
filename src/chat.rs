@@ -13,6 +13,8 @@ use sqlx::PgPool;
 use tokio::time;
 use uuid::Uuid;
 
+use sha2::{Digest, Sha256};
+
 use crate::auth::{AuthContext, KeyStore};
 use crate::blockchain::build_signed_chat_history_added_event;
 use crate::block_producer;
@@ -37,14 +39,19 @@ const SECRETARY_CHAT_NAMES: &[&str] = &[
 /// Sentinel citizen that owns the single shared (room) chat session.
 pub const ROOM_OWNER_ID: &str = "quazar_chat";
 pub const ROOM_OWNER_NAME: &str = "Общий чат";
-pub const SESSION_INACTIVITY: Duration = Duration::from_secs(30 * 60);
-pub const ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Prefix of synthetic session owners for off-site dialogues (Telegram, YouTube, mail).
+pub const DIALOGUE_OWNER_PREFIX: &str = "dlg:";
+/// Idle dialogue is compressed out of the live store after 15 minutes without a turn.
+pub const SESSION_INACTIVITY: Duration = Duration::from_secs(15 * 60);
+pub const ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
 pub const DEFAULT_SEARCH_LIMIT: i64 = 10;
 const MAX_SEARCH_LIMIT: i64 = 50;
 
 const MSG_COLS: &str = "id, citizen_id, citizen_name, content, created_at, session_id";
+const MSG_COLS_M: &str = "m.id, m.citizen_id, m.citizen_name, m.content, m.created_at, m.session_id";
+const PUBLIC_FEED_PRED: &str = "(s.user_id IS NULL OR s.user_id NOT LIKE 'dlg:%')";
 
 #[derive(Debug, Deserialize)]
 pub struct SendMessageRequest {
@@ -76,6 +83,17 @@ pub struct DbSearchQuery {
     pub scope: Option<String>,
     pub limit: Option<i64>,
     pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DialogueTurnRequest {
+    pub channel: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub speaker_id: Option<String>,
+    #[serde(default)]
+    pub speaker_name: Option<String>,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,20 +226,235 @@ fn decompress_zstd(data: &[u8]) -> Result<Vec<u8>, ChatError> {
 }
 
 async fn ensure_room_owner(pool: &PgPool) -> Result<(), ChatError> {
+    ensure_citizen_row(pool, ROOM_OWNER_ID, ROOM_OWNER_NAME).await
+}
+
+async fn ensure_citizen_row(pool: &PgPool, id: &str, name: &str) -> Result<(), ChatError> {
     let now = Utc::now().timestamp();
+    let display = if name.trim().is_empty() { id } else { name.trim() };
+    let display: String = display.chars().take(80).collect();
     sqlx::query(
         "INSERT INTO citizens (id, name, public_key, status, role, created_at, passport_issued)
          VALUES ($1, $2, $3, 'active', 'Citizen', $4, false)
          ON CONFLICT (id) DO NOTHING",
     )
-    .bind(ROOM_OWNER_ID)
-    .bind(ROOM_OWNER_NAME)
-    .bind("0000000000000000000000000000000000000000000000000000000000000001")
+    .bind(id)
+    .bind(&display)
+    .bind(dummy_pubkey(id))
     .bind(now)
     .execute(pool)
     .await
     .map_err(|e| ChatError::Database(e.to_string()))?;
     Ok(())
+}
+
+fn dummy_pubkey(id: &str) -> String {
+    hex::encode(Sha256::digest(id.as_bytes()))
+}
+
+pub fn is_dialogue_owner(user_id: &str) -> bool {
+    user_id.starts_with(DIALOGUE_OWNER_PREFIX)
+}
+
+pub fn normalize_dialogue_channel(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "telegram" | "tg" | "телеграм" | "телеграмм" => Some("telegram"),
+        "youtube" | "yt" | "ютуб" => Some("youtube"),
+        "email" | "mail" | "почта" => Some("email"),
+        "chat" | "site" | "сайт" => Some("chat"),
+        _ => None,
+    }
+}
+
+pub fn channel_of_session_owner(user_id: &str) -> &'static str {
+    if user_id == ROOM_OWNER_ID {
+        return "chat";
+    }
+    if let Some(rest) = user_id.strip_prefix(DIALOGUE_OWNER_PREFIX) {
+        if rest.starts_with("telegram:") {
+            return "telegram";
+        }
+        if rest.starts_with("youtube:") {
+            return "youtube";
+        }
+        if rest.starts_with("email:") {
+            return "email";
+        }
+    }
+    "chat"
+}
+
+fn sanitize_id_part(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    if s.is_empty() {
+        "unknown".to_string()
+    } else {
+        s
+    }
+}
+
+pub fn dialogue_owner_id(channel: &str, thread_id: &str) -> String {
+    let ch = sanitize_id_part(&channel.trim().to_ascii_lowercase());
+    let th = sanitize_id_part(thread_id);
+    let id = format!("{DIALOGUE_OWNER_PREFIX}{ch}:{th}");
+    if id.len() <= 180 {
+        return id;
+    }
+    let hash = hex::encode(Sha256::digest(id.as_bytes()));
+    format!("{DIALOGUE_OWNER_PREFIX}{ch}:{}", &hash[..24])
+}
+
+fn clamp_dialogue_content(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_MESSAGE_LEN {
+        return Some(trimmed.to_string());
+    }
+    let mut end = MAX_MESSAGE_LEN;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_string())
+}
+
+fn peer_citizen_id(channel: &str, speaker_id: &str) -> String {
+    let sid = speaker_id.trim();
+    if sid == SYSTEM_BOT_ID || sid == ROOM_OWNER_ID {
+        return sid.to_string();
+    }
+    if sid.starts_with("ext:") || sid.starts_with(DIALOGUE_OWNER_PREFIX) {
+        return sid.chars().take(180).collect();
+    }
+    format!("ext:{}:{}", sanitize_id_part(channel), sanitize_id_part(sid))
+}
+
+async fn resolve_speaker_citizen(
+    pool: &PgPool,
+    channel: &str,
+    speaker_id: &str,
+    speaker_name: &str,
+) -> Result<(String, String), ChatError> {
+    let display: String = {
+        let raw = if speaker_name.trim().is_empty() {
+            speaker_id.trim()
+        } else {
+            speaker_name.trim()
+        };
+        if raw.is_empty() {
+            "собеседник".to_string()
+        } else {
+            raw.chars().take(80).collect()
+        }
+    };
+
+    let sid = speaker_id.trim();
+    if sid == SYSTEM_BOT_ID
+        || sid.is_empty() && is_aiya_chat_author("", &display)
+    {
+        ensure_system_bot(pool).await?;
+        return Ok((SYSTEM_BOT_ID.to_string(), display));
+    }
+
+    if !sid.is_empty() {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM citizens WHERE id = $1)")
+            .bind(sid)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| ChatError::Database(e.to_string()))?;
+        if exists {
+            return Ok((sid.to_string(), display));
+        }
+    }
+
+    let id = peer_citizen_id(channel, if sid.is_empty() { &display } else { sid });
+    ensure_citizen_row(pool, &id, &display).await?;
+    Ok((id, display))
+}
+
+/// Record one turn of an off-site dialogue. Site `#chat` stays in the room session.
+pub async fn record_dialogue_turn(
+    state: &Arc<AppState>,
+    channel: &str,
+    thread_id: &str,
+    speaker_id: &str,
+    speaker_name: &str,
+    content: &str,
+) -> Result<ChatMessageRow, ChatError> {
+    let Some(channel) = normalize_dialogue_channel(channel) else {
+        return Err(ChatError::bad_request("Неизвестный канал диалога"));
+    };
+    if channel == "chat" {
+        return Err(ChatError::bad_request(
+            "Сайтовый чат пишется через /chat/send",
+        ));
+    }
+    let Some(content) = clamp_dialogue_content(content) else {
+        return Err(ChatError::bad_request("Сообщение не может быть пустым"));
+    };
+    let thread = thread_id.trim();
+    if thread.is_empty() {
+        return Err(ChatError::bad_request("Нужен идентификатор диалога"));
+    }
+
+    let owner_id = dialogue_owner_id(channel, thread);
+    let owner_name = format!("{channel} thread");
+    ensure_citizen_row(&state.db, &owner_id, &owner_name).await?;
+    let (citizen_id, citizen_name) =
+        resolve_speaker_citizen(&state.db, channel, speaker_id, speaker_name).await?;
+    let session_id = get_or_create_session_for(state, &owner_id).await?;
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+
+    sqlx::query(
+        "INSERT INTO chat_messages (id, citizen_id, citizen_name, content, created_at, session_id)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&id)
+    .bind(&citizen_id)
+    .bind(&citizen_name)
+    .bind(&content)
+    .bind(now)
+    .bind(&session_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ChatError::Database(e.to_string()))?;
+
+    sqlx::query("UPDATE chat_sessions SET last_activity = $1 WHERE id = $2")
+        .bind(now)
+        .bind(&session_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ChatError::Database(e.to_string()))?;
+
+    tracing::info!(
+        channel = %channel,
+        thread = %thread,
+        speaker = %citizen_name,
+        message_id = %id,
+        session_id = %session_id,
+        "dialogue turn recorded"
+    );
+
+    Ok(ChatMessageRow {
+        id,
+        citizen_id,
+        citizen_name,
+        content,
+        created_at: now,
+        session_id,
+    })
 }
 
 /// Resolve the local shared room session for gossip (no archive side-effects).
@@ -448,13 +681,20 @@ pub async fn get_or_create_session(
     _user_id: &str,
 ) -> Result<String, ChatError> {
     ensure_room_owner(&state.db).await?;
+    get_or_create_session_for(state, ROOM_OWNER_ID).await
+}
+
+async fn get_or_create_session_for(
+    state: &Arc<AppState>,
+    owner_id: &str,
+) -> Result<String, ChatError> {
     let pool = &state.db;
     let existing: Option<(String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT id, last_activity FROM chat_sessions
          WHERE user_id = $1 AND is_active = TRUE
          LIMIT 1",
     )
-    .bind(ROOM_OWNER_ID)
+    .bind(owner_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| ChatError::Database(e.to_string()))?;
@@ -477,7 +717,7 @@ pub async fn get_or_create_session(
          VALUES ($1, $2, $3, $3, TRUE)",
     )
     .bind(&session_id)
-    .bind(ROOM_OWNER_ID)
+    .bind(owner_id)
     .bind(now)
     .execute(pool)
     .await
@@ -518,13 +758,16 @@ pub async fn get_messages(
         .map_err(|e| ChatError::Database(e.to_string()))
 }
 
-/// All live (not-yet-archived) messages in the shared chat feed.
+/// Live messages of the shared site room (excludes off-site dlg: threads).
 pub async fn get_all_live_messages(pool: &PgPool) -> Result<Vec<ChatMessageRow>, ChatError> {
     let sql = format!(
-        "SELECT {MSG_COLS} FROM chat_messages
-         ORDER BY created_at ASC, id ASC"
+        "SELECT {MSG_COLS_M} FROM chat_messages m
+         JOIN chat_sessions s ON s.id = m.session_id
+         WHERE s.user_id = $1
+         ORDER BY m.created_at ASC, m.id ASC"
     );
     sqlx::query_as::<_, ChatMessageRow>(sqlx::AssertSqlSafe(sql))
+        .bind(ROOM_OWNER_ID)
         .fetch_all(pool)
         .await
         .map_err(|e| ChatError::Database(e.to_string()))
@@ -532,22 +775,10 @@ pub async fn get_all_live_messages(pool: &PgPool) -> Result<Vec<ChatMessageRow>,
 
 pub async fn check_inactive_sessions(pool: &PgPool) -> Result<Vec<String>, ChatError> {
     let cutoff = Utc::now() - chrono::Duration::from_std(SESSION_INACTIVITY).unwrap();
-    // Only the shared room session is archived (one ChatHistoryAdded per idle period).
-    // Close any leftover per-user active sessions without emitting events.
-    sqlx::query(
-        "UPDATE chat_sessions SET is_active = FALSE
-         WHERE is_active = TRUE AND user_id <> $1",
-    )
-    .bind(ROOM_OWNER_ID)
-    .execute(pool)
-    .await
-    .map_err(|e| ChatError::Database(e.to_string()))?;
-
     sqlx::query_scalar(
         "SELECT id FROM chat_sessions
-         WHERE is_active = TRUE AND user_id = $1 AND last_activity < $2",
+         WHERE is_active = TRUE AND last_activity < $1",
     )
-    .bind(ROOM_OWNER_ID)
     .bind(cutoff)
     .fetch_all(pool)
     .await
@@ -631,8 +862,8 @@ pub async fn close_and_archive_session(
         return Ok(None);
     }
 
-    // Room archive: full shared transcript (all live messages), one ChatHistoryAdded.
     let is_room = user_id == ROOM_OWNER_ID;
+    let channel = channel_of_session_owner(&user_id);
     let messages = if is_room {
         get_all_live_messages(pool).await?
     } else {
@@ -652,6 +883,7 @@ pub async fn close_and_archive_session(
     let payload = serde_json::json!({
         "session_id": session_id,
         "user_id": user_id,
+        "channel": channel,
         "room": is_room,
         "messages": messages,
     });
@@ -682,16 +914,11 @@ pub async fn close_and_archive_session(
     .map_err(|e| ChatError::Database(e.to_string()))?;
 
     if is_room {
-        sqlx::query("DELETE FROM chat_messages")
-            .execute(pool)
-            .await
-            .map_err(|e| ChatError::Database(e.to_string()))?;
-        // Close any leftover non-room sessions that still pointed at live messages.
         sqlx::query(
-            "UPDATE chat_sessions SET is_active = FALSE
-             WHERE is_active = TRUE AND id <> $1",
+            "DELETE FROM chat_messages
+             WHERE session_id IN (SELECT id FROM chat_sessions WHERE user_id = $1)",
         )
-        .bind(session_id)
+        .bind(ROOM_OWNER_ID)
         .execute(pool)
         .await
         .map_err(|e| ChatError::Database(e.to_string()))?;
@@ -749,6 +976,7 @@ pub async fn close_and_archive_session(
     tracing::info!(
         session_id = %session_id,
         archive_id = %archive_id,
+        channel = %channel,
         messages = messages.len(),
         event_id = ?event_id,
         "chat session archived"
@@ -1005,11 +1233,13 @@ pub async fn list_messages(
         if let Some(ref sid) = session_filter {
             let sql = format!(
                 r#"
-                SELECT {MSG_COLS}
-                FROM chat_messages
-                WHERE session_id = $4
-                  AND (created_at < $1 OR (created_at = $1 AND id < $2))
-                ORDER BY created_at DESC, id DESC
+                SELECT {MSG_COLS_M}
+                FROM chat_messages m
+                LEFT JOIN chat_sessions s ON s.id = m.session_id
+                WHERE m.session_id = $4
+                  AND {PUBLIC_FEED_PRED}
+                  AND (m.created_at < $1 OR (m.created_at = $1 AND m.id < $2))
+                ORDER BY m.created_at DESC, m.id DESC
                 LIMIT $3
                 "#
             );
@@ -1024,10 +1254,12 @@ pub async fn list_messages(
         } else {
             let sql = format!(
                 r#"
-                SELECT {MSG_COLS}
-                FROM chat_messages
-                WHERE created_at < $1 OR (created_at = $1 AND id < $2)
-                ORDER BY created_at DESC, id DESC
+                SELECT {MSG_COLS_M}
+                FROM chat_messages m
+                LEFT JOIN chat_sessions s ON s.id = m.session_id
+                WHERE {PUBLIC_FEED_PRED}
+                  AND (m.created_at < $1 OR (m.created_at = $1 AND m.id < $2))
+                ORDER BY m.created_at DESC, m.id DESC
                 LIMIT $3
                 "#
             );
@@ -1042,10 +1274,12 @@ pub async fn list_messages(
     } else if let Some(ref sid) = session_filter {
         let sql = format!(
             r#"
-            SELECT {MSG_COLS}
-            FROM chat_messages
-            WHERE session_id = $1
-            ORDER BY created_at DESC, id DESC
+            SELECT {MSG_COLS_M}
+            FROM chat_messages m
+            LEFT JOIN chat_sessions s ON s.id = m.session_id
+            WHERE m.session_id = $1
+              AND {PUBLIC_FEED_PRED}
+            ORDER BY m.created_at DESC, m.id DESC
             LIMIT $2
             "#
         );
@@ -1058,9 +1292,11 @@ pub async fn list_messages(
     } else {
         let sql = format!(
             r#"
-            SELECT {MSG_COLS}
-            FROM chat_messages
-            ORDER BY created_at DESC, id DESC
+            SELECT {MSG_COLS_M}
+            FROM chat_messages m
+            LEFT JOIN chat_sessions s ON s.id = m.session_id
+            WHERE {PUBLIC_FEED_PRED}
+            ORDER BY m.created_at DESC, m.id DESC
             LIMIT $1
             "#
         );
@@ -1098,11 +1334,14 @@ pub async fn search_messages(
     let rows = if let Some(exclude) = exclude_id.filter(|s| !s.is_empty()) {
         let sql = format!(
             r#"
-            SELECT {MSG_COLS}
-            FROM chat_messages, websearch_to_tsquery('russian', $1) AS query
-            WHERE to_tsvector('russian', content) @@ query
-              AND id <> $3
-            ORDER BY ts_rank(to_tsvector('russian', content), query) DESC
+            SELECT {MSG_COLS_M}
+            FROM chat_messages m
+            LEFT JOIN chat_sessions s ON s.id = m.session_id,
+                 websearch_to_tsquery('russian', $1) AS query
+            WHERE to_tsvector('russian', m.content) @@ query
+              AND {PUBLIC_FEED_PRED}
+              AND m.id <> $3
+            ORDER BY ts_rank(to_tsvector('russian', m.content), query) DESC
             LIMIT $2
             "#
         );
@@ -1115,10 +1354,13 @@ pub async fn search_messages(
     } else {
         let sql = format!(
             r#"
-            SELECT {MSG_COLS}
-            FROM chat_messages, websearch_to_tsquery('russian', $1) AS query
-            WHERE to_tsvector('russian', content) @@ query
-            ORDER BY ts_rank(to_tsvector('russian', content), query) DESC
+            SELECT {MSG_COLS_M}
+            FROM chat_messages m
+            LEFT JOIN chat_sessions s ON s.id = m.session_id,
+                 websearch_to_tsquery('russian', $1) AS query
+            WHERE to_tsvector('russian', m.content) @@ query
+              AND {PUBLIC_FEED_PRED}
+            ORDER BY ts_rank(to_tsvector('russian', m.content), query) DESC
             LIMIT $2
             "#
         );
@@ -1140,14 +1382,17 @@ async fn search_chat_results(
 ) -> Result<Vec<DbSearchResult>, ChatError> {
     sqlx::query_as::<_, DbSearchResult>(
         r#"
-        SELECT id,
-               citizen_name AS title,
-               content,
-               created_at,
+        SELECT m.id,
+               m.citizen_name AS title,
+               m.content,
+               m.created_at,
                'chat' AS source
-        FROM chat_messages, websearch_to_tsquery('russian', $1) AS q
-        WHERE to_tsvector('russian', content) @@ q
-        ORDER BY ts_rank(to_tsvector('russian', content), q) DESC
+        FROM chat_messages m
+        LEFT JOIN chat_sessions s ON s.id = m.session_id,
+             websearch_to_tsquery('russian', $1) AS q
+        WHERE to_tsvector('russian', m.content) @@ q
+          AND (s.user_id IS NULL OR s.user_id NOT LIKE 'dlg:%')
+        ORDER BY ts_rank(to_tsvector('russian', m.content), q) DESC
         LIMIT $2
         "#,
     )
@@ -1512,6 +1757,30 @@ pub async fn send_message_handler(
     }
 }
 
+pub async fn dialogue_turn_handler(
+    Extension(auth): Extension<AuthContext>,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DialogueTurnRequest>,
+) -> impl IntoResponse {
+    if let Some(resp) = reject_chat_send(&auth) {
+        return resp;
+    }
+
+    match record_dialogue_turn(
+        &state,
+        &req.channel,
+        &req.thread_id,
+        req.speaker_id.as_deref().unwrap_or(""),
+        req.speaker_name.as_deref().unwrap_or(""),
+        &req.content,
+    )
+    .await
+    {
+        Ok(row) => (StatusCode::CREATED, Json(ApiResponse::success(row))).into_response(),
+        Err(e) => e.to_response().into_response(),
+    }
+}
+
 pub async fn admin_send_message_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AdminSendMessageRequest>,
@@ -1603,6 +1872,52 @@ mod tests {
         let compressed = compress_zstd(raw).unwrap();
         assert!(compressed.len() < raw.len() + 64);
         assert_eq!(decompress_zstd(&compressed).unwrap(), raw);
+    }
+
+    #[test]
+    fn session_inactivity_is_fifteen_minutes() {
+        assert_eq!(SESSION_INACTIVITY, Duration::from_secs(15 * 60));
+        assert!(ARCHIVE_CHECK_INTERVAL <= SESSION_INACTIVITY);
+    }
+
+    #[test]
+    fn dialogue_owner_id_is_stable_and_sanitized() {
+        let a = dialogue_owner_id("telegram", "12345");
+        let b = dialogue_owner_id("Telegram", "12345");
+        assert_eq!(a, "dlg:telegram:12345");
+        assert_eq!(a, b);
+        let mail = dialogue_owner_id("email", "a@b.c");
+        assert!(mail.starts_with("dlg:email:"));
+        assert!(!mail.contains('@'));
+        assert!(is_dialogue_owner(&mail));
+        assert!(!is_dialogue_owner(ROOM_OWNER_ID));
+    }
+
+    #[test]
+    fn channel_of_session_owner_maps_prefixes() {
+        assert_eq!(channel_of_session_owner(ROOM_OWNER_ID), "chat");
+        assert_eq!(
+            channel_of_session_owner("dlg:telegram:99"),
+            "telegram"
+        );
+        assert_eq!(
+            channel_of_session_owner("dlg:youtube:abc"),
+            "youtube"
+        );
+        assert_eq!(channel_of_session_owner("dlg:email:x"), "email");
+        assert_eq!(normalize_dialogue_channel("ютуб"), Some("youtube"));
+        assert_eq!(normalize_dialogue_channel("почта"), Some("email"));
+        assert_eq!(normalize_dialogue_channel("nope"), None);
+    }
+
+    #[test]
+    fn clamp_dialogue_content_truncates() {
+        assert!(clamp_dialogue_content("  ").is_none());
+        assert_eq!(clamp_dialogue_content("  hi  ").as_deref(), Some("hi"));
+        let long = "я".repeat(MAX_MESSAGE_LEN + 40);
+        let clipped = clamp_dialogue_content(&long).unwrap();
+        assert!(clipped.len() <= MAX_MESSAGE_LEN);
+        assert!(!clipped.is_empty());
     }
 
     #[test]
