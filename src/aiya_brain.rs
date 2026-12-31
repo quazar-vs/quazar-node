@@ -306,6 +306,15 @@ pub async fn answer_pending_items(
             processed += 1;
             if auto_reply {
                 let sent = send_reply(cid, &out.answer).await;
+                if sent {
+                    crate::chain_events::spawn_aiya_reaction(
+                        state.clone(),
+                        "youtube",
+                        "reply",
+                        out.answer.clone(),
+                        serde_json::json!({ "comment_id": cid }),
+                    );
+                }
                 // Learn the outcome of the external action (experience memory).
                 let _ = record_experience(
                     state,
@@ -402,10 +411,19 @@ pub async fn answer_mail_items(
                     cfg,
                     &addr,
                     &format!("Re: {subject}"),
-                    out.answer,
+                    out.answer.clone(),
                 )
                 .await
                 .is_ok();
+                if sent {
+                    crate::chain_events::spawn_aiya_reaction(
+                        state.clone(),
+                        "email",
+                        "reply",
+                        out.answer.clone(),
+                        serde_json::json!({ "target": addr, "subject": subject }),
+                    );
+                }
                 let _ = record_experience(
                     state,
                     "reply_mail",

@@ -124,6 +124,13 @@ pub async fn notify_citizen(
             let cfg = crate::email::SmtpConfig::from_env().ok_or("SMTP не настроен")?;
             crate::email::send_plain_email_public(&cfg, &email, "Сообщение от Айи", message.to_string())
                 .await?;
+            crate::chain_events::spawn_aiya_reaction(
+                state.clone(),
+                "email",
+                "reply",
+                message.to_string(),
+                json!({ "citizen_id": citizen_id, "target": email }),
+            );
             Ok("email")
         }
         Channel::YouTube => {
@@ -131,6 +138,13 @@ pub async fn notify_citizen(
             if !crate::aiya_brain::send_reply(comment_id, message).await {
                 return Err("не удалось ответить в YouTube".into());
             }
+            crate::chain_events::spawn_aiya_reaction(
+                state.clone(),
+                "youtube",
+                "reply",
+                message.to_string(),
+                json!({ "citizen_id": citizen_id, "comment_id": comment_id }),
+            );
             Ok("youtube")
         }
         Channel::Telegram => {
@@ -153,6 +167,13 @@ pub async fn notify_citizen(
             if !out.status.success() {
                 return Err("не удалось отправить в Telegram".into());
             }
+            crate::chain_events::spawn_aiya_reaction(
+                state.clone(),
+                "telegram",
+                "reply",
+                message.to_string(),
+                json!({ "citizen_id": citizen_id, "chat_id": chat_id }),
+            );
             Ok("telegram")
         }
     }

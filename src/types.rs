@@ -254,6 +254,8 @@ pub enum QuazarEventType {
     /// Aiya learning recorded on-chain (memory = blockchain).
     KnowledgeLearned,
     ExperienceRecorded,
+    /// Every public reaction of Айя (chat, mail, YouTube, Telegram, …).
+    AiyaReaction,
 }
 
 impl std::fmt::Display for QuazarEventType {
@@ -342,6 +344,7 @@ impl QuazarEventType {
             "LawyerAction" => Ok(QuazarEventType::LawyerAction),
             "KnowledgeLearned" => Ok(QuazarEventType::KnowledgeLearned),
             "ExperienceRecorded" => Ok(QuazarEventType::ExperienceRecorded),
+            "AiyaReaction" => Ok(QuazarEventType::AiyaReaction),
             _ => Err(format!("Unknown event type: {}", s)),
         }
     }
@@ -369,7 +372,7 @@ impl QuazarEventType {
             "ExchangeNeedCreated","ExchangeAgentListed","ExchangeAgentDeal","ExchangeItemProcured","ExchangeEmission","LotExpired",
             "SvodServiceCreated","SvodServiceUpdated","SvodServiceDeactivated",
             "LawyerAction",
-            "KnowledgeLearned","ExperienceRecorded",
+            "KnowledgeLearned","ExperienceRecorded","AiyaReaction",
         ]
     }
 }
@@ -427,6 +430,11 @@ mod tests {
             QuazarEventType::LawyerAction
         );
         assert!(QuazarEventType::all_type_names().contains(&"LawyerAction"));
+        assert_eq!(
+            QuazarEventType::from_str("AiyaReaction").unwrap(),
+            QuazarEventType::AiyaReaction
+        );
+        assert!(QuazarEventType::all_type_names().contains(&"AiyaReaction"));
     }
 
     #[test]

@@ -866,6 +866,21 @@ pub async fn send_message(
 
     crate::channel::notify_user_message(&state, &row).await;
     maybe_wake_secretary_chat(&row);
+    if is_aiya_chat_author(&row.citizen_id, &row.citizen_name)
+        || matches!(auth.role, crate::types::Role::Aiya)
+    {
+        crate::chain_events::spawn_aiya_reaction(
+            state.clone(),
+            "chat",
+            "reply",
+            row.content.clone(),
+            serde_json::json!({
+                "message_id": row.id,
+                "citizen_id": row.citizen_id,
+                "citizen_name": row.citizen_name,
+            }),
+        );
+    }
 
     let state_gossip = state.clone();
     let row_gossip = row.clone();
@@ -935,6 +950,18 @@ pub async fn send_message_as_bot(
         created_at: now,
         session_id,
     };
+
+    crate::chain_events::spawn_aiya_reaction(
+        state.clone(),
+        "chat",
+        "reply",
+        row.content.clone(),
+        serde_json::json!({
+            "message_id": row.id,
+            "citizen_id": row.citizen_id,
+            "citizen_name": row.citizen_name,
+        }),
+    );
 
     let state_gossip = state.clone();
     let row_gossip = row.clone();

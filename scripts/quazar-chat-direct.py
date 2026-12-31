@@ -2122,6 +2122,17 @@ def process_youtube_events(
             f"parent={str(parent)[:18]}"
         )
         if ok:
+            register_aiya_reaction(
+                "youtube",
+                "reply",
+                draft,
+                {
+                    "comment_id": cid,
+                    "parent_id": str(parent),
+                    "video_id": str(item.get("videoId") or ""),
+                },
+            )
+        if ok:
             seen_yt_set.add(cid)
             seen_yt.append(cid)
             st["youtube_replied_ids"] = seen_yt[-500:]
@@ -2462,6 +2473,13 @@ def handle_telegram_items(
             f"TELEGRAM_SECRETARY_REPLY ok={ok} first_intro={first_intro} "
             f"tier={peer.get('tier')} chat={chat_id} parent={message_id}"
         )
+        if ok:
+            register_aiya_reaction(
+                "telegram",
+                "reply",
+                draft,
+                {"chat_id": chat_id, "message_id": str(message_id or "")},
+            )
         if ok and qd is not None and peer_key:
             qd.mark_introduced(
                 "telegram",
@@ -2753,6 +2771,34 @@ def generate_reply(or_key: str, models: list[str], history: list[dict], user_tex
             continue
         log(f"LLM_FAIL {model} {st}:{str(data)[:160]}")
     return ""
+
+
+def register_aiya_reaction(channel: str, action: str, text: str, extra: dict | None = None) -> None:
+    """Write a public Айя reaction into the registry. Chat replies go through /chat/send on the node."""
+    key = os.environ.get("QUAZAR_API_KEY") or (read_key(KEY_FILE) if KEY_FILE.exists() else "")
+    if not key:
+        log("AIYA_REACTION skip: no API key")
+        return
+    body = {
+        "event_type": "AiyaReaction",
+        "title": "Реакция Айи",
+        "description": f"Айя · {channel}/{action}: {(text or '')[:180]}",
+        "data": {
+            "channel": channel,
+            "action": action,
+            "content": (text or "")[:2000],
+            **(extra or {}),
+        },
+    }
+    st, data = http_json(
+        f"{CHAT_BASE}/hermes/event",
+        method="POST",
+        body=body,
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=20,
+    )
+    ok = st in (200, 201) or (isinstance(data, dict) and data.get("status") in ("success", "ok", "inserted", "already_exists"))
+    log(f"AIYA_REACTION {channel}/{action} st={st} ok={ok}")
 
 
 def send_chat(text: str) -> bool:

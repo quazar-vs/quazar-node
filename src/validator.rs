@@ -628,6 +628,11 @@ impl EventValidator {
                 Self::require_str(data, "outcome")?;
                 Ok(())
             }
+            QuazarEventType::AiyaReaction => {
+                Self::require_str(data, "channel")?;
+                Self::require_str(data, "action")?;
+                Ok(())
+            }
         }
     }
 
@@ -824,5 +829,17 @@ mod tests {
     fn validate_citizen_name_rejects_reserved() {
         let err = EventValidator::validate_citizen_name(FOUNDER_DISPLAY_NAME, &[]).unwrap_err();
         assert!(matches!(err, ValidationError::InvalidCitizenName(_)));
+    }
+
+    #[test]
+    fn aiya_reaction_requires_channel_and_action() {
+        let t = QuazarEventType::AiyaReaction;
+        assert!(EventValidator::validate_event_data(&t, &serde_json::json!({}), &[]).is_err());
+        assert!(EventValidator::validate_event_data(
+            &t,
+            &serde_json::json!({"channel": "chat", "action": "reply", "content": "Квазар жив."}),
+            &[]
+        )
+        .is_ok());
     }
 }
